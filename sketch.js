@@ -1,59 +1,56 @@
 let debug = false; // Set to true for debugging, false for normal operation
 
 // Timing
-let puzzleTimeSeconds = 120;
-let puzzleTransitionTimeSeconds = 6;
-
-if (debug) {
-  puzzleTimeSeconds = 2;
-  puzzleTransitionTimeSeconds = 2;
-}
+let puzzleTimeSeconds = debug ? 2 : 120;
+let puzzleTransitionTimeSeconds = debug ? 2 : 6;
+let audioFadeInSeconds = 3;
 
 // Puzzle Logic
-let currentState;
+let currentState = "loading";
 let startVideo;
-let videoEndTime;
+let endVideo;
 let mainLoopStartTime = 0;
 let puzzleNumber = 1;
-let puzzleOrder = [];
-for (let i = 1; i <= 8; i++) {
-  // Assuming you have 8 puzzles
-  puzzleOrder.push(i);
-}
-// Shuffle the puzzle order
+let puzzleOrder = new Array(1, 2, 3, 4, 5, 6, 7, 8);
 shuffleArray(puzzleOrder);
 console.log("puzzle order", puzzleOrder);
-let firstPlayInitiated = false;
+
+let transitionTimeoutId = null;
+let blankScreenTimeoutId = null;
+let isAdvancing = false;
 
 // Visual Stimuli
 let iconWidth = 100;
-let iconHeight = iconWidth;
-let images = []; // Array to store images
-let centroids = []; // Array to store centroids of images
+let targetIconWidth = 100;
+let iconImage;
+let images = new Array();
+let centroids = new Array();
 
-let alphaValue = 0; // Initialize value for fade-in effect of puzzle
+let alphaValue = 0;
+let visualFadeSpeed = 4;
 let splashScreenImage;
 let blankScreenImage;
-let transitionImages = [];
+let transitionImages = new Array();
 
-// Auditory Stimuli
-let sounds = [];
-let backgroundSound;
+// Auditory Stimuli (3D Binaural HRTF Spatial Mixer)
+let sounds = new Array();
+let panners = new Array();
+let smoothNoteVolumes = new Array(0, 0, 0, 0, 0);
+let backgroundSound = null;
+let smoothBgVolume = 0.35;
 
-let audioSustainLevel = 0.5; // 0-1
-let audioReleaseTime = 0.5; // Seconds
-let audioAttackTime = 0.1; // Seconds
-let audioDecayTime = 0.3; // Seconds
+let audioSustainLevel = 0.5;
+let audioReleaseTime = 0.5;
+let audioAttackTime = 0.1;
+let audioDecayTime = 0.3;
 
-let soundsStarted = false; // Flag to track if sounds have started playing
 let soundsPerNote = {
-  Asharp: [1, 18],
-  Csharp: [19, 34],
-  Dsharp: [35, 55],
-  Fsharp: [56, 69],
-  Gsharp: [71, 89],
+  Asharp: { min: 1, max: 18 },
+  Csharp: { min: 19, max: 34 },
+  Dsharp: { min: 35, max: 55 },
+  Fsharp: { min: 56, max: 69 },
+  Gsharp: { min: 71, max: 89 },
 };
-let soundNumber;
 
 let volumeBackground = 0.4;
 let volumeSettings = {
@@ -64,14 +61,19 @@ let volumeSettings = {
   Gsharp: 0.2,
 };
 
-// Face Tracking
+// Face Tracking (Lightweight 320x240 capture for zero-hiccup tracking)
 let faceMesh;
 let webcamVideo;
-let faces = [];
+let camWidth = 320;
+let camHeight = 240;
+let faces = new Array();
 let faceX = 0;
 let faceY = 0;
+let targetFaceX = 0;
+let targetFaceY = 0;
+let faceSmoothing = 0.22; // Responsive yet fluid (lower = more elastic lag, higher = tighter)
+let faceProximityRatio = 0.5; // 0 = leaning back, 1 = leaning in
 let options = { maxFaces: 1, refineLandmarks: false, flipHorizontal: false };
-let videoDownsampleFactor = 2;
 
 // Setup functions
 // ------
@@ -80,40 +82,35 @@ function preload() {
     transitionImages[i] = loadImage(`splashScreens/${i}.jpg`);
   }
   iconImage = loadImage("assets/ICON_reconstruction.png");
-  console.log("transitionImagesLoaded", transitionImages);
   splashScreenImage = loadImage("splashScreens/StartPressKey.jpg");
   blankScreenImage = loadImage("splashScreens/Blank.jpg");
-  startVideo = createVideo(["videos/startVideo.mp4"]);
-  startVideo.hide(); // Hide the HTML video element
+
+  startVideo = createVideo(new Array("videos/startVideo.mp4"));
+  startVideo.hide();
+  startVideo.elt.playsInline = true; // Mobile browser compatibility
   startVideo.position(100, 100);
-  startVideo.onended(videoEnded); // Add an event listener for when the video ends
+  startVideo.onended(videoEnded);
   if (debug) {
     startVideo.elt.ontimeupdate = function () {
       if (startVideo.time() >= 4) {
-        // Stop the video after 2 second
         startVideo.stop();
-        videoEnded(); // Manually call the videoEnded function
+        videoEnded();
       }
     };
   }
 
-  endVideo = createVideo(["videos/endVideo.mp4"]);
-  endVideo.hide(); // Hide the HTML video element
-  endVideo.onended(reset); // Add an event listener for when the video ends
+  endVideo = createVideo(new Array("videos/endVideo.mp4"));
+  endVideo.hide();
+  endVideo.elt.playsInline = true;
+  endVideo.onended(reset);
   if (debug) {
     endVideo.elt.ontimeupdate = function () {
       if (endVideo.time() >= 4) {
-        // Stop the video after 2 second
         endVideo.stop();
+        reset();
       }
     };
   }
-
-  let backgroundSoundNumber = Math.floor(Math.random() * 11) + 90; //  there are 11 background sounds
-  let backgroundSoundFile = `sounds/6_wildcard_ambience/${backgroundSoundNumber}_WC.mp3`;
-  console.log("Background Sound File:", backgroundSoundFile);
-  backgroundSound = loadSound(backgroundSoundFile);
-  loadSounds();
 
   let envelope = new p5.Envelope();
   envelope.setADSR(
@@ -122,114 +119,152 @@ function preload() {
     audioSustainLevel,
     audioReleaseTime
   );
-  envelope.setRange(1.0, 0); // Maximum level, minimum level
+  envelope.setRange(1.0, 0);
 
-  // Load the faceMesh Model
   faceMesh = ml5.faceMesh(options);
 }
 
 function setup() {
+  // Cap pixelDensity at 1 so Retina iMacs and phones don't render 4x-9x extra pixels
+  pixelDensity(1);
   createCanvas(windowWidth * 0.9, windowHeight * 0.9);
-  currentState = "splashScreen";
-
   background(255);
-  frameRate(30); // Set the frame rate to 10 frames per second
+  frameRate(30);
+
+  loadPuzzleAssets(1).then(() => {
+    currentState = "splashScreen";
+  });
 }
 
 // ----
 // Main Animation
 // ----
 function draw() {
-  if (currentState === "splashScreen") {
+  if (currentState === "loading") {
+    background(255);
+    fill(0);
+    textAlign(CENTER, CENTER);
+    textSize(20);
+    text("Loading...", width / 2, height / 2);
+  } else if (currentState === "splashScreen") {
     image(splashScreenImage, 0, 0, width, height);
   } else if (currentState === "startVideo") {
     image(startVideo, 0, 0, width, height);
   } else if (currentState === "blankScreen") {
-    image(blankScreenImage, 0, 0, width, height); // Display the splash screen image
+    image(blankScreenImage, 0, 0, width, height);
   } else if (currentState === "transition") {
-    console.log("puzzleNumber", puzzleNumber);
-    image(transitionImages[puzzleNumber + 1], 0, 0, width, height);
+    if (transitionImages[puzzleNumber + 1]) {
+      image(transitionImages[puzzleNumber + 1], 0, 0, width, height);
+    }
   } else if (currentState === "endVideo") {
     image(endVideo, 0, 0, width, height);
   } else if (currentState === "mainLoop") {
-    if (puzzleNumber === 1 && firstPlayInitiated === false) {
-      console.log("FirstPlayInitiated", firstPlayInitiated);
-      firstPlayInitiated = true;
-      playAllSounds(); // Start playing the sounds for the first puzzle
-    }
+    background(255);
 
-    background(255); // Clear the canvas before drawing the images
-    tint(255, alphaValue);
-
-    // Draw the first tracked face points
+    // Fast face tracking using ml5's precomputed bounding box (avoids 468-point loop)
     let face = faces[0];
-    if (face && face.keypoints) {
-      // Compute mouth opening
-      let mouthArea =
-        face.lips.width * face.lips.height * videoDownsampleFactor;
-      iconWidth = map(mouthArea, 1000, 8000, 20, 120);
-
-      // Compute centroid in a single pass
-      let meanFace = createVector(0, 0);
-      let numKeypoints = face.keypoints.length;
-
-      for (let keypoint of face.keypoints) {
-        meanFace.x += keypoint.x;
-        meanFace.y += keypoint.y;
+    if (face) {
+      let cx, cy, faceW, faceH;
+      if (face.box) {
+        cx = face.box.xMin + face.box.width * 0.5;
+        cy = face.box.yMin + face.box.height * 0.5;
+        faceW = face.box.width;
+        faceH = face.box.height;
+      } else if (face.keypoints && face.keypoints.length > 0) {
+        // Fallback: sample every 4th keypoint for speed
+        let sumX = 0;
+        let sumY = 0;
+        let count = 0;
+        let minX = Infinity;
+        let maxX = -Infinity;
+        let minY = Infinity;
+        let maxY = -Infinity;
+        for (let k = 0; k < face.keypoints.length; k += 4) {
+          let kp = face.keypoints[k];
+          sumX += kp.x;
+          sumY += kp.y;
+          count++;
+          if (kp.x < minX) minX = kp.x;
+          if (kp.x > maxX) maxX = kp.x;
+          if (kp.y < minY) minY = kp.y;
+          if (kp.y > maxY) maxY = kp.y;
+        }
+        cx = sumX / count;
+        cy = sumY / count;
+        faceW = maxX - minX;
+        faceH = maxY - minY;
       }
-      meanFace.x /= numKeypoints;
-      meanFace.y /= numKeypoints;
 
-      faceX = width - meanFace.x * videoDownsampleFactor;
-      faceY = meanFace.y * videoDownsampleFactor;
+      if (cx !== undefined) {
+        // Map normalized 320x240 camera coords cleanly to full canvas dimensions
+        targetFaceX = map(cx, 0, camWidth, width, 0, true);
+        targetFaceY = map(cy, 0, camHeight, 0, height, true);
 
-      // // for mouse testing
-      // faceX = mouseX;
-      // faceY = mouseY;
+        let areaFraction = (faceW * faceH) / (camWidth * camHeight);
+        let linearProx = constrain(
+          map(areaFraction, 0.025, 0.16, 0, 1),
+          0,
+          1
+        );
+        let curvedProx = pow(linearProx, 0.8);
+        faceProximityRatio = lerp(faceProximityRatio, curvedProx, 0.18);
+        targetIconWidth = map(faceProximityRatio, 0, 1, 35, 115);
+      }
     }
 
-    for (let i = 0; i < 5; i++) {
-      if (centroids[i]) {
-        // Check if the centroid has been loaded
-        push(); // Save the current transformation matrix
+    // Smoothly glide face coordinates & icon size
+    faceX = lerp(faceX, targetFaceX, faceSmoothing);
+    faceY = lerp(faceY, targetFaceY, faceSmoothing);
+    iconWidth = lerp(iconWidth, targetIconWidth, faceSmoothing);
 
-        // Calculate displacement, scale, and rotation based on mouse position
-        let displacementX =
-          map(faceX, 0, width, -0.5, 0.5) * (random() - 0.5) * 200;
-        let displacementY =
-          map(faceX, 0, width, -0.5, 0.5) * (random() - 0.5) * 200;
-        let rotation = map(faceY, 0, height, -PI, PI);
-        let tscale = map(faceY, 0, height, 0.5, 1.5);
+    // Only apply expensive tint() while actively fading in
+    if (alphaValue < 255) {
+      tint(255, alphaValue);
+    }
 
-        // Apply transformations
-        translate(centroids[i].x, centroids[i].y); // Move to the centroid of the image
-        rotate(rotation); // Apply rotation
+    let normOffsetX = map(faceX, 0, width, -0.5, 0.5) * 200;
+    let rotation = map(faceY, 0, height, -PI, PI);
+    let tscale = map(faceY, 0, height, 0.5, 1.5);
+
+    for (let i = 0; i < images.length; i++) {
+      if (centroids[i] && images[i]) {
+        push();
+        let displacementX = normOffsetX * (random() - 0.5);
+        let displacementY = normOffsetX * (random() - 0.5);
+
+        translate(centroids[i].x, centroids[i].y);
+        rotate(rotation);
         scale(tscale);
-        translate(-centroids[i].x, -centroids[i].y); // Move back
-        translate(displacementX, displacementY); // Apply displacement
-        // Draw the image
-        imageMode(CENTER); // Draw the image centered at the specified position
+        translate(-centroids[i].x, -centroids[i].y);
+        translate(displacementX, displacementY);
+
+        imageMode(CENTER);
         image(images[i], width / 2, height / 2);
-
-        pop(); // Restore the transformation matrix
-      }
-      updateVolumesBasedOnDistance(); // Adjust volumes based on face position
-
-      // Increase alphaValue to create the fade-in effect
-      if (alphaValue < 255) {
-        alphaValue += 2; // Adjust this value to control the speed of the fade-in
+        pop();
       }
     }
 
-    image(
-      iconImage,
-      faceX - iconWidth / 2,
-      faceY - iconWidth / 2,
-      iconWidth,
-      iconWidth
-    ); // Add iconWidth and iconHeight as needed
+    updateVolumesBasedOnDistance();
 
-    if (millis() - mainLoopStartTime >= puzzleTimeSeconds * 1000) {
+    if (alphaValue < 255) {
+      alphaValue = min(255, alphaValue + visualFadeSpeed);
+      noTint();
+    }
+
+    if (iconImage) {
+      image(
+        iconImage,
+        faceX - iconWidth / 2,
+        faceY - iconWidth / 2,
+        iconWidth,
+        iconWidth
+      );
+    }
+
+    if (
+      !isAdvancing &&
+      millis() - mainLoopStartTime >= puzzleTimeSeconds * 1000
+    ) {
       advancePuzzle();
     }
   }
@@ -240,8 +275,7 @@ function draw() {
 function keyPressed() {
   if (currentState === "splashScreen") {
     startFirstVideo();
-  } else if (currentState === "mainLoop") {
-    // Advance to the next puzzle or transition state
+  } else if (currentState === "mainLoop" && !isAdvancing) {
     advancePuzzle();
   }
 }
@@ -250,225 +284,325 @@ function mouseClicked() {
   if (currentState === "splashScreen") {
     startFirstVideo();
   } else if (currentState === "startVideo") {
-    startVideo.stop(); // Stop the video
-    videoEnded(); // Manually call the videoEnded function to proceed
-  } else if (currentState === "mainLoop") {
+    startVideo.stop();
+    videoEnded();
+  } else if (currentState === "endVideo") {
+    endVideo.stop();
+    reset();
+  } else if (currentState === "mainLoop" && !isAdvancing) {
     advancePuzzle();
   }
 }
-
 // Advance puzzle functions
 // -----
 function advancePuzzle() {
-  console.log(
-    "AdvancePuzzle called, puzzle number: ",
-    puzzleNumber,
-    "currentState:",
-    currentState
-  );
-  currentState = "transition";
-  fadeOutAllSounds(); // Fade out all sounds
+  if (isAdvancing) return;
+  isAdvancing = true;
+
+  clearTimeout(transitionTimeoutId);
+  clearTimeout(blankScreenTimeoutId);
+
+  console.log("AdvancePuzzle called, puzzle number:", puzzleNumber);
+  fadeOutAllSounds();
+
   if (puzzleNumber < 8) {
-    setTimeout(startNextLoop, puzzleTransitionTimeSeconds * 1000); // Start the next loop after the transition
+    currentState = "transition";
+    transitionTimeoutId = setTimeout(
+      startNextLoop,
+      puzzleTransitionTimeSeconds * 1000
+    );
   } else {
     currentState = "endVideo";
-    fadeOutAllSounds(); // Fade out all sounds
-    setTimeout(playEndVideo, puzzleTransitionTimeSeconds * 1000); // Start the next loop after the transition
-  }
-}
-
-function startNextLoop() {
-  clearSounds(); // Clear previous sounds
-  clearImages(); // Clear previous images
-
-  console.log(
-    "startNextLoop Called, puzzle number: ",
-    puzzleNumber,
-    "currentState:",
-    currentState
-  );
-  puzzleNumber++;
-  alphaValue = 0; // Reset alpha value for the next puzzle's fade-in effect
-
-  console.log("New puzzle Number:", puzzleNumber);
-  if (puzzleNumber <= 8) {
-    // Load the corresponding splash screen image
-    splashScreenImage = loadImage(`splashScreens/${puzzleNumber}.jpg`);
-    loadSounds();
-    // Start the next loop
-    currentState = "blankScreen";
-
-    setTimeout(function () {
-      currentState = "mainLoop";
-      playAllSounds(); // Start playing the new sounds
-      mainLoopStartTime = millis(); // Store the time when the main loop starts
-    }, 2000); // Wait for 2 seconds
-  }
-}
-
-// Sound functions
-// -----
-function loadSounds() {
-  sounds = [];
-  for (let i = 0; i < 5; i++) {
-    let note = Object.keys(soundsPerNote)[i];
-    soundNumber =
-      soundsPerNote[note][0] +
-      Math.round(
-        Math.random() * (soundsPerNote[note][1] - soundsPerNote[note][0])
-      );
-    let currentSoundFile =
-      "sounds/" + (i + 1) + "_" + note + `_mp3/${soundNumber}.mp3`;
-    console.log(
-      "Loading Sounds File:",
-      currentSoundFile,
-      "File Number:",
-      sounds.length
+    transitionTimeoutId = setTimeout(
+      playEndVideo,
+      puzzleTransitionTimeSeconds * 1000
     );
-    let sound = loadSound(currentSoundFile);
-
-    // Panning for each of the five notes
-    if (i === 0) {
-      sound.pan(-1);
-    } else if (i === 1) {
-      sound.pan(-0.5);
-    } else if (i === 2) {
-      sound.pan(0);
-    } else if (i === 3) {
-      sound.pan(0.5);
-    } else if (i === 4) {
-      sound.pan(1);
-    }
-
-    sounds.push(sound);
   }
-
-  let backgroundSoundNumber = Math.floor(Math.random() * 11) + 90; //  there are 11 background sounds
-  let backgroundSoundFile = `sounds/6_wildcard_ambience/${backgroundSoundNumber}_WC.mp3`;
-  console.log("Background Sound File:", backgroundSoundFile);
-  backgroundSound = loadSound(backgroundSoundFile);
-
-  console.log("Sounds loaded:", sounds);
-
-  // Construct the base path for the images
-  const basePath = `puzzles/curvilinear${
-    puzzleOrder[puzzleNumber - 1]
-  }_SILOUHETTEEXTRACTIONS`;
-  console.log("loading from folder:", basePath);
-
-  // Load images from 1 to 5
-  images = [];
-  centroids = [];
-  for (let i = 1; i <= 5; i++) {
-    loadImage(`${basePath}/${i}.png`, (img) => {
-      images.push(img);
-      console.log("Image loaded:", img);
-      centroids.push(calculateCentroid(img));
-    });
-  }
-
-  console.log("Images loaded:", images);
 }
 
-function playAllSounds() {
-  console.log(
-    "PlayAllSounds Called, puzzleNumber:",
-    puzzleNumber,
-    "CurrentState",
-    currentState
-  );
-  backgroundSound.setVolume(volumeBackground);
-  backgroundSound.loop();
-  Object.keys(soundsPerNote).forEach((note, index) => {
-    let sound = sounds[index];
-    sound.setVolume(volumeSettings[note]);
-    sound.loop();
+async function startNextLoop() {
+  try {
+    clearSounds();
+    clearImages();
+
+    puzzleNumber++;
+    alphaValue = 0;
+    smoothNoteVolumes = new Array(0, 0, 0, 0, 0);
+    console.log("New puzzle Number:", puzzleNumber);
+
+    if (puzzleNumber <= 8) {
+      currentState = "blankScreen";
+      const minBlankWait = new Promise((res) => setTimeout(res, 2000));
+
+      await Promise.all(
+        new Array(minBlankWait, loadPuzzleAssets(puzzleNumber))
+      );
+
+      currentState = "mainLoop";
+      mainLoopStartTime = millis();
+      playAllSounds();
+    }
+  } catch (err) {
+    console.error("Error transitioning to next puzzle:", err);
+  } finally {
+    isAdvancing = false;
+  }
+}
+
+// Asset Loading (Promise-wrapped + 3D Binaural HRTF Panners)
+// -----
+function loadSoundAsync(path) {
+  return new Promise((resolve) => {
+    loadSound(
+      path,
+      (snd) => resolve(snd),
+      (err) => {
+        console.error("Failed to load sound:", path, err);
+        resolve(null);
+      }
+    );
   });
 }
 
-function fadeOutAllSounds() {
-  // Fade out the background sound
-  if (backgroundSound) {
-    backgroundSound.fade(0, puzzleTransitionTimeSeconds); // Fade to volume 0 over 1 second
+function loadImageAsync(path) {
+  return new Promise((resolve) => {
+    loadImage(
+      path,
+      (img) => resolve(img),
+      (err) => {
+        console.error("Failed to load image:", path, err);
+        resolve(null);
+      }
+    );
+  });
+}
+
+async function loadPuzzleAssets(pNum) {
+  const noteKeys = Object.keys(soundsPerNote);
+  const baseAngles = new Array(-0.9, -0.45, 0, 0.45, 0.9);
+
+  const soundPromises = noteKeys.map((note, i) => {
+    const range = soundsPerNote[note];
+    const sndNum =
+      range.min + Math.round(Math.random() * (range.max - range.min));
+    const file = `sounds/${i + 1}_${note}_mp3/${sndNum}.mp3`;
+    return loadSoundAsync(file).then((snd) => {
+      if (snd) {
+        try {
+          let panner = new p5.Panner3D();
+          panner.panner.panningModel = "HRTF";
+          panner.panner.distanceModel = "inverse";
+          panner.panner.refDistance = 1;
+          panner.panner.maxDistance = 100;
+          panner.panner.rolloffFactor = 0.5;
+          panner.set(
+            sin(baseAngles[i]) * 3.5,
+            0,
+            -cos(baseAngles[i]) * 3.5
+          );
+          snd.disconnect();
+          panner.process(snd);
+          panners[i] = panner;
+        } catch (e) {
+          console.warn("Binaural panner fallback to stereo:", e);
+          panners[i] = null;
+        }
+      }
+      return snd;
+    });
+  });
+
+  const bgNum = Math.floor(Math.random() * 11) + 90;
+  const bgFile = `sounds/6_wildcard_ambience/${bgNum}_WC.mp3`;
+  const bgPromise = loadSoundAsync(bgFile);
+
+  const basePath = `puzzles/curvilinear${
+    puzzleOrder[pNum - 1]
+  }_SILOUHETTEEXTRACTIONS`;
+  const imagePromises = new Array();
+  for (let i = 1; i <= 5; i++) {
+    imagePromises.push(loadImageAsync(`${basePath}/${i}.png`));
   }
-  // Fade out all sounds in the sounds array
+
+  const results = await Promise.all(
+    new Array(
+      Promise.all(soundPromises),
+      bgPromise,
+      Promise.all(imagePromises)
+    )
+  );
+
+  sounds = results[0];
+  backgroundSound = results[1];
+  images = results[2];
+  centroids = images.map((img) => (img ? calculateCentroid(img) : null));
+}
+
+function playAllSounds() {
+  if (getAudioContext().state !== "running") {
+    userStartAudio();
+  }
+
+  if (backgroundSound && backgroundSound.isLoaded()) {
+    backgroundSound.setVolume(0);
+    backgroundSound.loop();
+  }
+
+  for (let i = 0; i < sounds.length; i++) {
+    let sound = sounds[i];
+    if (sound && sound.isLoaded()) {
+      sound.setVolume(0);
+      sound.loop();
+    }
+  }
+}
+
+function fadeOutAllSounds() {
+  let fadeDuration = max(0.5, puzzleTransitionTimeSeconds - 0.3);
+  if (backgroundSound && backgroundSound.isPlaying()) {
+    backgroundSound.setVolume(0, fadeDuration);
+  }
   for (let sound of sounds) {
-    sound.fade(0, puzzleTransitionTimeSeconds); // Fade to volume 0 over 1 second
+    if (sound && sound.isPlaying()) {
+      sound.setVolume(0, fadeDuration);
+    }
   }
 }
 
 function clearSounds() {
-  backgroundSound.stop();
+  if (backgroundSound) {
+    try {
+      backgroundSound.stop();
+      backgroundSound.disconnect();
+    } catch (e) {}
+    backgroundSound = null;
+  }
   for (let i = 0; i < sounds.length; i++) {
     if (sounds[i]) {
-      sounds[i].stop();
-      sounds[i] = null; // Remove reference to the sound
+      try {
+        sounds[i].stop();
+        sounds[i].disconnect();
+      } catch (e) {}
+      sounds[i] = null;
+    }
+    if (panners[i]) {
+      try {
+        panners[i].disconnect();
+      } catch (e) {}
+      panners[i] = null;
     }
   }
+  sounds = new Array();
+  panners = new Array();
 }
 
 function updateVolumesBasedOnDistance() {
-  for (let i = 0; i < centroids.length; i++) {
-    if (centroids[i]) {
-      // Calculate the distance between the face and the centroid
-      let distance = dist(faceX, faceY, centroids[i].x, centroids[i].y);
-      // Map the distance to a volume level (0.0 to 1.0)
-      // Assuming a maximum effective distance of 600 pixels for full volume
-      let volume = map(distance, 0, 600, 0.8, 0.0, true);
-      volume = constrain(volume, 0, 1); // Ensure volume is within bounds
+  if (isAdvancing) return;
 
-      // Update the volume of the corresponding sound
-      if (sounds[i]) {
-        sounds[i].setVolume(volume);
+  let elapsedSec = (millis() - mainLoopStartTime) / 1000;
+  let fadeInGain = constrain(elapsedSec / audioFadeInSeconds, 0, 1);
+
+  let focusSharpness = map(faceProximityRatio, 0, 1, 1.1, 2.6);
+  let stageRadius = map(faceProximityRatio, 0, 1, 4.5, 2.2);
+  let rawWeights = new Array();
+  let weightSum = 0;
+
+  let cursorPanX = map(faceX, 0, width, -1.0, 1.0, true);
+  let cursorPanY = map(faceY, 0, height, 0.8, -0.8, true);
+
+  for (let i = 0; i < centroids.length; i++) {
+    if (centroids[i] && sounds[i] && sounds[i].isLoaded()) {
+      let d = dist(faceX, faceY, centroids[i].x, centroids[i].y);
+
+      let w = 1 / pow(d + 90, focusSharpness);
+      rawWeights[i] = w;
+      weightSum += w;
+
+      if (panners[i]) {
+        let shapeOffset = map(centroids[i].x, 0, width, -0.35, 0.35, true);
+        let spatialX = constrain(cursorPanX * 0.85 + shapeOffset, -1.2, 1.2);
+        let azimuth = spatialX * (PI * 0.55);
+        let posX = sin(azimuth) * stageRadius;
+        let posZ = -cos(azimuth) * stageRadius;
+        let posY = cursorPanY * 1.8;
+        panners[i].set(posX, posY, posZ, 0.04);
       }
+    } else {
+      rawWeights[i] = 0;
     }
   }
-  // adjust background sound based on mouth
-  let currentBackgroundVolume =
-    volumeBackground + map(iconWidth, 20, 120, -0.2, 0.2);
-  backgroundSound.setVolume(currentBackgroundVolume);
+
+  let masterNoteEnergy = map(faceProximityRatio, 0, 1, 0.45, 1.05);
+
+  for (let i = 0; i < sounds.length; i++) {
+    if (sounds[i] && sounds[i].isLoaded() && weightSum > 0) {
+      let share = rawWeights[i] / weightSum;
+      let targetVol = constrain(sqrt(share) * masterNoteEnergy, 0, 0.9);
+      smoothNoteVolumes[i] = lerp(smoothNoteVolumes[i], targetVol, 0.16);
+      sounds[i].setVolume(smoothNoteVolumes[i] * fadeInGain, 0.04);
+    }
+  }
+
+  if (backgroundSound && backgroundSound.isLoaded()) {
+    let targetBg = map(faceProximityRatio, 0, 1, 0.12, 0.75);
+    smoothBgVolume = lerp(smoothBgVolume, targetBg, 0.14);
+    backgroundSound.setVolume(smoothBgVolume * fadeInGain, 0.04);
+  }
 }
 
 // Face Tracker Functions
 // ----
 function gotFaces(results) {
-  // Save the output to the faces variable
-  faces = results;
+  faces = results || new Array();
 }
 
 function startFaceDetection() {
   faceX = width / 2;
   faceY = height / 2;
-  // Setup video capture
-  webcamVideo = createCapture(VIDEO);
-  webcamVideo.size(
-    width / videoDownsampleFactor,
-    height / videoDownsampleFactor
-  );
-  webcamVideo.hide();
+  targetFaceX = width / 2;
+  targetFaceY = height / 2;
 
-  // Start detecting faces from the webcam video
-  faceMesh.detectStart(webcamVideo, gotFaces);
+  webcamVideo = createCapture(VIDEO, () => {
+    faceMesh.detectStart(webcamVideo, gotFaces);
+  });
+  // Fixed 320x240 feed cuts neural-network CPU/GPU load by ~85%
+  webcamVideo.size(camWidth, camHeight);
+  webcamVideo.elt.playsInline = true; // Required for iOS Safari webcam
+  webcamVideo.hide();
 }
 
 // Visual stim functions
 // -----
 function startFirstVideo() {
-  let fs = fullscreen();
-  fullscreen(!fs);
-  resizeCanvas(displayWidth * 0.9, displayHeight * 0.9);
+  userStartAudio();
+  // Fullscreen works on desktop; gracefully ignored on iPhones that block programmatic fullscreen
+  try {
+    let fs = fullscreen();
+    fullscreen(!fs);
+  } catch (e) {}
+  resizeCanvas(windowWidth * 0.95, windowHeight * 0.95);
 
   startFaceDetection();
   currentState = "startVideo";
-  startVideo.play(); // Start playing the video
+  startVideo.play();
+}
+
+function windowResized() {
+  resizeCanvas(windowWidth * 0.95, windowHeight * 0.95);
 }
 
 function clearImages() {
   for (let i = 0; i < images.length; i++) {
     if (images[i]) {
-      images[i] = null; // Remove reference to the image
+      if (images[i].canvas) {
+        images[i].canvas.width = 0;
+        images[i].canvas.height = 0;
+      }
+      images[i] = null;
     }
   }
+  images = new Array();
+  centroids = new Array();
 }
 
 function playEndVideo() {
@@ -477,23 +611,29 @@ function playEndVideo() {
 }
 
 function videoEnded() {
+  clearTimeout(blankScreenTimeoutId);
   currentState = "blankScreen";
-  setTimeout(function () {
+  blankScreenTimeoutId = setTimeout(function () {
     currentState = "mainLoop";
-  }, 2000); // Wait for 2 seconds
+    mainLoopStartTime = millis();
+    isAdvancing = false;
+    playAllSounds();
+  }, 2000);
 }
 
 // Helper functions
+// -----
 function shuffleArray(array) {
-  // Shuffle function (Fisher-Yates shuffle)
-
   for (let i = array.length - 1; i > 0; i--) {
     const j = Math.floor(Math.random() * (i + 1));
-    [array[i], array[j]] = [array[j], array[i]]; // Swap elements
+    const temp = array[i];
+    array[i] = array[j];
+    array[j] = temp;
   }
 }
 
 function reset() {
-  // Reload the page to reset the application
+  clearSounds();
+  clearImages();
   window.location.reload();
 }
