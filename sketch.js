@@ -28,7 +28,7 @@ let images = [];
 let centroids = [];
 
 let alphaValue = 0;
-let visualFadeSpeed = 4;
+let visualFadeSpeed = 6;
 let splashScreenImage;
 let blankScreenImage;
 let transitionImages = [];
@@ -62,9 +62,9 @@ let volumeSettings = {
   Gsharp: 0.2,
 };
 
-// Face Tracking (Lightweight 320x240 capture for zero-hiccup tracking)
+// Face Tracking (Lightweight 320x240 capture for cross-browser speed)
 let faceMesh;
-let webcamVideo;
+let webcamElement = null;
 let camWidth = 320;
 let camHeight = 240;
 let faces = [];
@@ -76,6 +76,29 @@ let faceSmoothing = 0.22;
 let faceProximityRatio = 0.5;
 let isDetecting = false;
 let options = { maxFaces: 1, refineLandmarks: false, flipHorizontal: false };
+
+// Helper to keep internal canvas resolution fast on high-DPI iMac displays
+function getOptimalCanvasSize(scaleFactor = 0.9) {
+  const maxW = 1280;
+  let targetW = Math.floor(windowWidth * scaleFactor);
+  let targetH = Math.floor(windowHeight * scaleFactor);
+  if (targetW > maxW) {
+    const ratio = maxW / targetW;
+    targetW = maxW;
+    targetH = Math.floor(targetH * ratio);
+  }
+  return { w: targetW, h: targetH };
+}
+
+function fitCanvasToWindow(scaleFactor = 0.95) {
+  const size = getOptimalCanvasSize(scaleFactor);
+  resizeCanvas(size.w, size.h);
+  const cnv = document.querySelector("canvas");
+  if (cnv) {
+    cnv.style.width = Math.floor(windowWidth * scaleFactor) + "px";
+    cnv.style.height = Math.floor(windowHeight * scaleFactor) + "px";
+  }
+}
 
 // Setup functions
 // ------
@@ -92,7 +115,6 @@ function preload() {
   startVideo.elt.playsInline = true;
   startVideo.elt.setAttribute("playsinline", "");
   startVideo.elt.setAttribute("webkit-playsinline", "");
-  startVideo.position(100, 100);
   startVideo.onended(videoEnded);
   if (debug) {
     startVideo.elt.ontimeupdate = function () {
@@ -127,12 +149,19 @@ function preload() {
   );
   envelope.setRange(1.0, 0);
 
+  if (typeof ml5 !== "undefined" && ml5.setBackend) {
+    try {
+      ml5.setBackend("webgl");
+    } catch (e) {}
+  }
   faceMesh = ml5.faceMesh(options);
 }
 
 function setup() {
   pixelDensity(1);
-  createCanvas(windowWidth * 0.9, windowHeight * 0.9);
+  const size = getOptimalCanvasSize(0.9);
+  createCanvas(size.w, size.h);
+  fitCanvasToWindow(0.9);
   background(255);
   frameRate(30);
 
@@ -226,14 +255,16 @@ function draw() {
     faceY = lerp(faceY, targetFaceY, faceSmoothing);
     iconWidth = lerp(iconWidth, targetIconWidth, faceSmoothing);
 
-    if (alphaValue < 255) {
-      tint(255, alphaValue);
+    let isFadingIn = alphaValue < 255;
+    if (isFadingIn) {
+      drawingContext.globalAlpha = alphaValue / 255;
     }
 
     let normOffsetX = map(faceX, 0, width, -0.5, 0.5) * 200;
     let rotation = map(faceY, 0, height, -PI, PI);
     let tscale = map(faceY, 0, height, 0.5, 1.5);
 
+    imageMode(CENTER);
     for (let i = 0; i < images.length; i++) {
       if (centroids[i] && images[i]) {
         push();
@@ -246,18 +277,18 @@ function draw() {
         translate(-centroids[i].x, -centroids[i].y);
         translate(displacementX, displacementY);
 
-        imageMode(CENTER);
         image(images[i], width / 2, height / 2);
         pop();
       }
     }
+    imageMode(CORNER);
+
+    if (isFadingIn) {
+      drawingContext.globalAlpha = 1.0;
+      alphaValue = min(255, alphaValue + visualFadeSpeed);
+    }
 
     updateVolumesBasedOnDistance();
-
-    if (alphaValue < 255) {
-      alphaValue = min(255, alphaValue + visualFadeSpeed);
-      noTint();
-    }
 
     if (iconImage) {
       image(
@@ -556,59 +587,86 @@ function updateVolumesBasedOnDistance() {
   }
 }
 
-// Face Tracker Functions
+// Face Tracker Functions (Firefox + Windows + Safari compatible)
 // ----
 function gotFaces(results) {
   faces = results || [];
 }
 
-function startFaceDetection(onReadyCallback) {
+async function startFaceDetection(onReadyCallback) {
   faceX = width / 2;
   faceY = height / 2;
   targetFaceX = width / 2;
   targetFaceY = height / 2;
 
-  const constraints = {
-    video: {
-      width: { ideal: camWidth },
-      height: { ideal: camHeight },
-      facingMode: "user",
-    },
-    audio: false,
+  let finished = false;
+  const finishOnce = () => {
+    if (finished) return;
+    finished = true;
+    if (onReadyCallback) onReadyCallback();
   };
 
-  webcamVideo = createCapture(constraints, () => {
-    const vid = webcamVideo.elt;
-    const beginTracking = () => {
-      if (isDetecting) return;
-      if (vid.videoWidth > 0 && vid.videoHeight > 0) {
-        isDetecting = true;
-        try {
-          faceMesh.detectStart(vid, gotFaces);
-        } catch (err) {
-          console.error("FaceMesh detectStart error:", err);
+  try {
+    // Use native getUserMedia directly so Firefox & Windows cameras never hang on p5 createCapture
+    const stream = await navigator.mediaDevices.getUserMedia({
+      video: {
+        width: { ideal: camWidth },
+        height: { ideal: camHeight },
+      },
+      audio: false,
+    });
+
+    webcamElement = document.createElement("video");
+    webcamElement.width = camWidth;
+    webcamElement.height = camHeight;
+    webcamElement.autoplay = true;
+    webcamElement.muted = true;
+    webcamElement.playsInline = true;
+    webcamElement.setAttribute("playsinline", "");
+    webcamElement.setAttribute("webkit-playsinline", "");
+    webcamElement.setAttribute("muted", "");
+
+    // Keep element visually invisible WITHOUT display:none so Firefox continuously decodes frames
+    webcamElement.style.position = "fixed";
+    webcamElement.style.top = "0";
+    webcamElement.style.left = "0";
+    webcamElement.style.width = "1px";
+    webcamElement.style.height = "1px";
+    webcamElement.style.opacity = "0";
+    webcamElement.style.pointerEvents = "none";
+    document.body.appendChild(webcamElement);
+
+    webcamElement.srcObject = stream;
+
+    // Explicitly play() so Firefox starts decoding frames immediately after permission is granted
+    await webcamElement.play();
+
+    // Wait briefly until valid dimensions are available (with a 2-second failsafe)
+    const startTime = performance.now();
+    const waitForDimensions = () => {
+      if (webcamElement.videoWidth > 0 && webcamElement.videoHeight > 0) {
+        if (!isDetecting) {
+          isDetecting = true;
+          try {
+            faceMesh.detectStart(webcamElement, gotFaces);
+          } catch (err) {
+            console.error("FaceMesh detectStart error:", err);
+          }
         }
-        if (onReadyCallback) onReadyCallback();
+        finishOnce();
+      } else if (performance.now() - startTime < 2000) {
+        requestAnimationFrame(waitForDimensions);
       } else {
-        requestAnimationFrame(beginTracking);
+        console.warn("Webcam dimensions timeout, proceeding anyway.");
+        finishOnce();
       }
     };
 
-    if (vid.readyState >= 2) {
-      beginTracking();
-    } else {
-      vid.addEventListener("loadeddata", beginTracking, { once: true });
-    }
-  });
-
-  // Safari requires explicit playsinline + muted attributes on hidden capture videos
-  webcamVideo.elt.playsInline = true;
-  webcamVideo.elt.muted = true;
-  webcamVideo.elt.setAttribute("playsinline", "");
-  webcamVideo.elt.setAttribute("webkit-playsinline", "");
-  webcamVideo.elt.setAttribute("muted", "");
-  webcamVideo.size(camWidth, camHeight);
-  webcamVideo.hide();
+    waitForDimensions();
+  } catch (err) {
+    console.error("Camera permission or stream error:", err);
+    finishOnce();
+  }
 }
 
 // Visual stim functions
@@ -619,7 +677,6 @@ function startFirstVideo() {
 
   userStartAudio();
 
-  // Request webcam BEFORE entering fullscreen so Safari's permission prompt is never buried
   startFaceDetection(() => {
     isStartingExperience = false;
     try {
@@ -628,14 +685,14 @@ function startFirstVideo() {
       }
     } catch (e) {}
 
-    resizeCanvas(windowWidth * 0.95, windowHeight * 0.95);
+    fitCanvasToWindow(0.95);
     currentState = "startVideo";
     startVideo.play();
   });
 }
 
 function windowResized() {
-  resizeCanvas(windowWidth * 0.95, windowHeight * 0.95);
+  fitCanvasToWindow(0.95);
 }
 
 function clearImages() {
@@ -687,8 +744,9 @@ function reset() {
     }
   } catch (e) {}
   try {
-    if (webcamVideo && webcamVideo.elt && webcamVideo.elt.srcObject) {
-      webcamVideo.elt.srcObject.getTracks().forEach((track) => track.stop());
+    if (webcamElement && webcamElement.srcObject) {
+      webcamElement.srcObject.getTracks().forEach((track) => track.stop());
+      webcamElement.remove();
     }
   } catch (e) {}
   clearSounds();
