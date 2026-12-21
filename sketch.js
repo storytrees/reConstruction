@@ -19,6 +19,7 @@ let transitionTimeoutId = null;
 let blankScreenTimeoutId = null;
 let isAdvancing = false;
 let isStartingExperience = false;
+let resizeTimer = null;
 
 // Visual Stimuli
 let iconWidth = 100;
@@ -26,6 +27,7 @@ let targetIconWidth = 100;
 let iconImage;
 let images = [];
 let centroids = [];
+let imageScaleFactor = 1;
 
 let alphaValue = 0;
 let visualFadeSpeed = 6;
@@ -77,27 +79,80 @@ let faceProximityRatio = 0.5;
 let isDetecting = false;
 let options = { maxFaces: 1, refineLandmarks: false, flipHorizontal: false };
 
-// Helper to keep internal canvas resolution fast on high-DPI iMac displays
-function getOptimalCanvasSize(scaleFactor = 0.9) {
+// Viewport & Retina DPI Helpers
+function getViewportDimensions() {
+  const vw =
+    document.documentElement.clientWidth ||
+    window.innerWidth ||
+    windowWidth;
+  const vh =
+    document.documentElement.clientHeight ||
+    window.innerHeight ||
+    windowHeight;
+  return { vw, vh };
+}
+
+function getOptimalCanvasSize(scaleFactor = 0.95) {
+  const { vw, vh } = getViewportDimensions();
   const maxW = 1280;
-  let targetW = Math.floor(windowWidth * scaleFactor);
-  let targetH = Math.floor(windowHeight * scaleFactor);
-  if (targetW > maxW) {
-    const ratio = maxW / targetW;
-    targetW = maxW;
-    targetH = Math.floor(targetH * ratio);
+  let cssW = Math.floor(vw * scaleFactor);
+  let cssH = Math.floor(vh * scaleFactor);
+  let internalW = cssW;
+  let internalH = cssH;
+
+  if (internalW > maxW) {
+    const ratio = maxW / internalW;
+    internalW = maxW;
+    internalH = Math.floor(internalH * ratio);
   }
-  return { w: targetW, h: targetH };
+  return { internalW, internalH, cssW, cssH };
+}
+
+function applyCanvasLayout(canvasEl) {
+  if (!canvasEl) return;
+  document.documentElement.style.overflow = "hidden";
+  document.documentElement.style.margin = "0";
+  document.documentElement.style.padding = "0";
+  document.documentElement.style.backgroundColor = "#ffffff";
+
+  document.body.style.overflow = "hidden";
+  document.body.style.margin = "0";
+  document.body.style.padding = "0";
+  document.body.style.backgroundColor = "#ffffff";
+
+  canvasEl.style.position = "fixed";
+  canvasEl.style.top = "50%";
+  canvasEl.style.left = "50%";
+  canvasEl.style.transform = "translate(-50%, -50%)";
+  canvasEl.style.maxWidth = "100vw";
+  canvasEl.style.maxHeight = "100vh";
+  canvasEl.style.display = "block";
+}
+
+function updateImageScaleAndCentroids() {
+  if (!images || images.length === 0) return;
+  let validImg = images.find((img) => img && img.width > 0 && img.height > 0);
+  if (validImg) {
+    imageScaleFactor = min(width / validImg.width, height / validImg.height);
+  } else {
+    imageScaleFactor = 1;
+  }
+  centroids = images.map((img) => (img ? calculateCentroid(img) : null));
 }
 
 function fitCanvasToWindow(scaleFactor = 0.95) {
   const size = getOptimalCanvasSize(scaleFactor);
-  resizeCanvas(size.w, size.h);
+  pixelDensity(1);
+  resizeCanvas(size.internalW, size.internalH);
+
   const cnv = document.querySelector("canvas");
   if (cnv) {
-    cnv.style.width = Math.floor(windowWidth * scaleFactor) + "px";
-    cnv.style.height = Math.floor(windowHeight * scaleFactor) + "px";
+    applyCanvasLayout(cnv);
+    cnv.style.width = size.cssW + "px";
+    cnv.style.height = size.cssH + "px";
   }
+
+  updateImageScaleAndCentroids();
 }
 
 // Setup functions
@@ -158,10 +213,11 @@ function preload() {
 }
 
 function setup() {
+  const size = getOptimalCanvasSize(0.95);
+  let cnv = createCanvas(size.internalW, size.internalH);
   pixelDensity(1);
-  const size = getOptimalCanvasSize(0.9);
-  createCanvas(size.w, size.h);
-  fitCanvasToWindow(0.9);
+  applyCanvasLayout(cnv.elt);
+  fitCanvasToWindow(0.95);
   background(255);
   frameRate(30);
 
@@ -277,7 +333,13 @@ function draw() {
         translate(-centroids[i].x, -centroids[i].y);
         translate(displacementX, displacementY);
 
-        image(images[i], width / 2, height / 2);
+        image(
+          images[i],
+          width / 2,
+          height / 2,
+          images[i].width * imageScaleFactor,
+          images[i].height * imageScaleFactor
+        );
         pop();
       }
     }
@@ -415,6 +477,43 @@ function loadImageAsync(path) {
   });
 }
 
+function calculateCentroid(img) {
+  if (!img || !img.width || !img.height) {
+    return { x: width / 2, y: height / 2 };
+  }
+  img.loadPixels();
+  let sumX = 0;
+  let sumY = 0;
+  let count = 0;
+  const step = 4;
+
+  for (let y = 0; y < img.height; y += step) {
+    for (let x = 0; x < img.width; x += step) {
+      const idx = (y * img.width + x) * 4;
+      const alpha = img.pixels[idx + 3];
+      if (alpha > 20) {
+        sumX += x;
+        sumY += y;
+        count++;
+      }
+    }
+  }
+
+  if (count === 0) {
+    return { x: width / 2, y: height / 2 };
+  }
+
+  const drawnW = img.width * imageScaleFactor;
+  const drawnH = img.height * imageScaleFactor;
+  const offsetX = width / 2 - drawnW / 2;
+  const offsetY = height / 2 - drawnH / 2;
+
+  return {
+    x: (sumX / count) * imageScaleFactor + offsetX,
+    y: (sumY / count) * imageScaleFactor + offsetY,
+  };
+}
+
 async function loadPuzzleAssets(pNum) {
   const noteKeys = Object.keys(soundsPerNote);
   const baseAngles = [-0.9, -0.45, 0, 0.45, 0.9];
@@ -472,7 +571,7 @@ async function loadPuzzleAssets(pNum) {
   sounds = results[0];
   backgroundSound = results[1];
   images = results[2];
-  centroids = images.map((img) => (img ? calculateCentroid(img) : null));
+  updateImageScaleAndCentroids();
 }
 
 function playAllSounds() {
@@ -607,7 +706,6 @@ async function startFaceDetection(onReadyCallback) {
   };
 
   try {
-    // Use native getUserMedia directly so Firefox & Windows cameras never hang on p5 createCapture
     const stream = await navigator.mediaDevices.getUserMedia({
       video: {
         width: { ideal: camWidth },
@@ -626,7 +724,6 @@ async function startFaceDetection(onReadyCallback) {
     webcamElement.setAttribute("webkit-playsinline", "");
     webcamElement.setAttribute("muted", "");
 
-    // Keep element visually invisible WITHOUT display:none so Firefox continuously decodes frames
     webcamElement.style.position = "fixed";
     webcamElement.style.top = "0";
     webcamElement.style.left = "0";
@@ -637,11 +734,8 @@ async function startFaceDetection(onReadyCallback) {
     document.body.appendChild(webcamElement);
 
     webcamElement.srcObject = stream;
-
-    // Explicitly play() so Firefox starts decoding frames immediately after permission is granted
     await webcamElement.play();
 
-    // Wait briefly until valid dimensions are available (with a 2-second failsafe)
     const startTime = performance.now();
     const waitForDimensions = () => {
       if (webcamElement.videoWidth > 0 && webcamElement.videoHeight > 0) {
@@ -685,14 +779,19 @@ function startFirstVideo() {
       }
     } catch (e) {}
 
-    fitCanvasToWindow(0.95);
-    currentState = "startVideo";
-    startVideo.play();
+    setTimeout(() => {
+      fitCanvasToWindow(0.95);
+      currentState = "startVideo";
+      startVideo.play();
+    }, 200);
   });
 }
 
 function windowResized() {
-  fitCanvasToWindow(0.95);
+  clearTimeout(resizeTimer);
+  resizeTimer = setTimeout(() => {
+    fitCanvasToWindow(0.95);
+  }, 150);
 }
 
 function clearImages() {
