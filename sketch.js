@@ -19,6 +19,7 @@ let transitionTimeoutId = null;
 let blankScreenTimeoutId = null;
 let isAdvancing = false;
 let isStartingExperience = false;
+let statusMessage = "Please allow camera access to begin...";
 
 // Visual Stimuli
 let iconWidth = 100;
@@ -62,8 +63,9 @@ let volumeSettings = {
   Gsharp: 0.2,
 };
 
-// Face Tracking (Lightweight 320x240 capture for cross-browser speed)
-let faceMesh;
+// Face Tracking
+let faceMesh = null;
+let faceMeshReady = false;
 let webcamElement = null;
 let camWidth = 320;
 let camHeight = 240;
@@ -149,21 +151,46 @@ function preload() {
   );
   envelope.setRange(1.0, 0);
 
-  if (typeof ml5 !== "undefined" && ml5.setBackend) {
-    try {
-      ml5.setBackend("webgl");
-    } catch (e) {}
+  // Initialize ml5 faceMesh non-blockingly so preload never stalls in Firefox
+  initFaceMeshModel();
+}
+
+function initFaceMeshModel() {
+  if (typeof ml5 === "undefined") {
+    console.warn("ml5 not loaded");
+    return;
   }
-  faceMesh = ml5.faceMesh(options);
+  try {
+    faceMesh = ml5.faceMesh(options, () => {
+      faceMeshReady = true;
+      console.log("FaceMesh model ready");
+      // If webcam already started before model finished loading, start detection now
+      if (webcamElement && webcamElement.videoWidth > 0 && !isDetecting) {
+        beginDetectionLoop();
+      }
+    });
+  } catch (e) {
+    console.error("Failed to initialize faceMesh:", e);
+  }
 }
 
 function setup() {
   pixelDensity(1);
   const size = getOptimalCanvasSize(0.9);
-  createCanvas(size.w, size.h);
+  const cnv = createCanvas(size.w, size.h);
   fitCanvasToWindow(0.9);
   background(255);
   frameRate(30);
+
+  // Native DOM listeners guarantee Firefox (Windows & Mac) treats clicks/keys as trusted gestures
+  const handleNativeGesture = (e) => {
+    if (currentState === "splashScreen" && !isStartingExperience) {
+      e.preventDefault();
+      startFirstVideo();
+    }
+  };
+  cnv.elt.addEventListener("pointerdown", handleNativeGesture);
+  window.addEventListener("keydown", handleNativeGesture);
 
   loadPuzzleAssets(1).then(() => {
     currentState = "splashScreen";
@@ -188,7 +215,7 @@ function draw() {
       fill(255);
       textAlign(CENTER, CENTER);
       textSize(20);
-      text("Please allow camera access to begin...", width / 2, height / 2);
+      text(statusMessage, width / 2, height / 2);
     }
   } else if (currentState === "startVideo") {
     image(startVideo, 0, 0, width, height);
@@ -202,6 +229,9 @@ function draw() {
     image(endVideo, 0, 0, width, height);
   } else if (currentState === "mainLoop") {
     background(255);
+
+    let activeW = (webcamElement && webcamElement.videoWidth) || camWidth;
+    let activeH = (webcamElement && webcamElement.videoHeight) || camHeight;
 
     let face = faces[0];
     if (face) {
@@ -236,10 +266,10 @@ function draw() {
       }
 
       if (cx !== undefined) {
-        targetFaceX = map(cx, 0, camWidth, width, 0, true);
-        targetFaceY = map(cy, 0, camHeight, 0, height, true);
+        targetFaceX = map(cx, 0, activeW, width, 0, true);
+        targetFaceY = map(cy, 0, activeH, 0, height, true);
 
-        let areaFraction = (faceW * faceH) / (camWidth * camHeight);
+        let areaFraction = (faceW * faceH) / (activeW * activeH);
         let linearProx = constrain(
           map(areaFraction, 0.025, 0.16, 0, 1),
           0,
@@ -312,17 +342,13 @@ function draw() {
 // User Interactions
 // -----
 function keyPressed() {
-  if (currentState === "splashScreen" && !isStartingExperience) {
-    startFirstVideo();
-  } else if (currentState === "mainLoop" && !isAdvancing) {
+  if (currentState === "mainLoop" && !isAdvancing) {
     advancePuzzle();
   }
 }
 
 function mouseClicked() {
-  if (currentState === "splashScreen" && !isStartingExperience) {
-    startFirstVideo();
-  } else if (currentState === "startVideo") {
+  if (currentState === "startVideo") {
     startVideo.stop();
     videoEnded();
   } else if (currentState === "endVideo") {
@@ -587,13 +613,24 @@ function updateVolumesBasedOnDistance() {
   }
 }
 
-// Face Tracker Functions (Firefox + Windows + Safari compatible)
+// Face Tracker Functions (Firefox Windows/Mac + Safari + Chrome compatible)
 // ----
 function gotFaces(results) {
   faces = results || [];
 }
 
-async function startFaceDetection(onReadyCallback) {
+function beginDetectionLoop() {
+  if (isDetecting || !faceMesh || !faceMeshReady || !webcamElement) return;
+  try {
+    isDetecting = true;
+    faceMesh.detectStart(webcamElement, gotFaces);
+  } catch (err) {
+    isDetecting = false;
+    console.error("FaceMesh detectStart error:", err);
+  }
+}
+
+function startFaceDetection(onReadyCallback) {
   faceX = width / 2;
   faceY = height / 2;
   targetFaceX = width / 2;
@@ -603,70 +640,75 @@ async function startFaceDetection(onReadyCallback) {
   const finishOnce = () => {
     if (finished) return;
     finished = true;
+    clearTimeout(hardSafetyTimer);
     if (onReadyCallback) onReadyCallback();
   };
 
-  try {
-    // Use native getUserMedia directly so Firefox & Windows cameras never hang on p5 createCapture
-    const stream = await navigator.mediaDevices.getUserMedia({
-      video: {
-        width: { ideal: camWidth },
-        height: { ideal: camHeight },
-      },
-      audio: false,
-    });
-
-    webcamElement = document.createElement("video");
-    webcamElement.width = camWidth;
-    webcamElement.height = camHeight;
-    webcamElement.autoplay = true;
-    webcamElement.muted = true;
-    webcamElement.playsInline = true;
-    webcamElement.setAttribute("playsinline", "");
-    webcamElement.setAttribute("webkit-playsinline", "");
-    webcamElement.setAttribute("muted", "");
-
-    // Keep element visually invisible WITHOUT display:none so Firefox continuously decodes frames
-    webcamElement.style.position = "fixed";
-    webcamElement.style.top = "0";
-    webcamElement.style.left = "0";
-    webcamElement.style.width = "1px";
-    webcamElement.style.height = "1px";
-    webcamElement.style.opacity = "0";
-    webcamElement.style.pointerEvents = "none";
-    document.body.appendChild(webcamElement);
-
-    webcamElement.srcObject = stream;
-
-    // Explicitly play() so Firefox starts decoding frames immediately after permission is granted
-    await webcamElement.play();
-
-    // Wait briefly until valid dimensions are available (with a 2-second failsafe)
-    const startTime = performance.now();
-    const waitForDimensions = () => {
-      if (webcamElement.videoWidth > 0 && webcamElement.videoHeight > 0) {
-        if (!isDetecting) {
-          isDetecting = true;
-          try {
-            faceMesh.detectStart(webcamElement, gotFaces);
-          } catch (err) {
-            console.error("FaceMesh detectStart error:", err);
-          }
-        }
-        finishOnce();
-      } else if (performance.now() - startTime < 2000) {
-        requestAnimationFrame(waitForDimensions);
-      } else {
-        console.warn("Webcam dimensions timeout, proceeding anyway.");
-        finishOnce();
-      }
-    };
-
-    waitForDimensions();
-  } catch (err) {
-    console.error("Camera permission or stream error:", err);
+  // Hard 5-second failsafe so Firefox can NEVER hang on the grey overlay
+  const hardSafetyTimer = setTimeout(() => {
+    console.warn("Camera startup timed out, proceeding without blocking.");
     finishOnce();
+  }, 5000);
+
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    statusMessage = "Camera unavailable (requires HTTPS or localhost). Starting...";
+    setTimeout(finishOnce, 800);
+    return;
   }
+
+  // Use simple { video: true } so Windows Boot Camp & Firefox webcam drivers never reject constraints
+  navigator.mediaDevices
+    .getUserMedia({ video: true, audio: false })
+    .then((stream) => {
+      statusMessage = "Starting camera...";
+      webcamElement = document.createElement("video");
+      webcamElement.autoplay = true;
+      webcamElement.muted = true;
+      webcamElement.playsInline = true;
+      webcamElement.setAttribute("autoplay", "");
+      webcamElement.setAttribute("muted", "");
+      webcamElement.setAttribute("playsinline", "");
+      webcamElement.setAttribute("webkit-playsinline", "");
+
+      // Keep off-screen with non-zero dimensions so Firefox decodes frames without stalling
+      webcamElement.style.position = "fixed";
+      webcamElement.style.top = "-9999px";
+      webcamElement.style.left = "-9999px";
+      webcamElement.style.width = camWidth + "px";
+      webcamElement.style.height = camHeight + "px";
+      webcamElement.style.opacity = "0.01";
+      webcamElement.style.pointerEvents = "none";
+      document.body.appendChild(webcamElement);
+
+      const onStreamReady = () => {
+        if (webcamElement.videoWidth > 0) {
+          camWidth = webcamElement.videoWidth;
+          camHeight = webcamElement.videoHeight;
+        }
+        // Do NOT await play()—Firefox can hang its promise on MediaStreams
+        const p = webcamElement.play();
+        if (p && typeof p.catch === "function") {
+          p.catch((e) => console.warn("Webcam play() notice:", e));
+        }
+        beginDetectionLoop();
+        finishOnce();
+      };
+
+      webcamElement.onloadedmetadata = onStreamReady;
+      webcamElement.srcObject = stream;
+
+      // Fallback poll in case loadedmetadata already fired synchronously
+      setTimeout(() => {
+        if (!finished && webcamElement && webcamElement.readyState >= 1) {
+          onStreamReady();
+        }
+      }, 400);
+    })
+    .catch((err) => {
+      console.error("Camera permission or stream error:", err);
+      statusMessage = "Camera access denied or unavailable. Starting...";
+      setTimeout(finishOnce, 800);
+    });
 }
 
 // Visual stim functions
@@ -674,9 +716,14 @@ async function startFaceDetection(onReadyCallback) {
 function startFirstVideo() {
   if (isStartingExperience) return;
   isStartingExperience = true;
+  statusMessage = "Please allow camera access to begin...";
 
-  userStartAudio();
+  // 1. Trigger audio synchronously inside the gesture
+  try {
+    userStartAudio();
+  } catch (e) {}
 
+  // 2. Immediately call getUserMedia synchronously inside the gesture (no await before it)
   startFaceDetection(() => {
     isStartingExperience = false;
     try {
@@ -687,7 +734,14 @@ function startFirstVideo() {
 
     fitCanvasToWindow(0.95);
     currentState = "startVideo";
-    startVideo.play();
+    const vidPlay = startVideo.play();
+    if (vidPlay && typeof vidPlay.catch === "function") {
+      vidPlay.catch(() => {
+        // If autoplay is blocked after async permission prompt, play muted first
+        startVideo.elt.muted = true;
+        startVideo.play();
+      });
+    }
   });
 }
 
