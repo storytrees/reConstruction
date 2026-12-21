@@ -17,8 +17,10 @@ console.log("puzzle order", puzzleOrder);
 
 let transitionTimeoutId = null;
 let blankScreenTimeoutId = null;
+let resizeTimeoutId = null;
 let isAdvancing = false;
 let isStartingExperience = false;
+let p5Canvas = null;
 
 // Visual Stimuli
 let iconWidth = 100;
@@ -77,27 +79,48 @@ let faceProximityRatio = 0.5;
 let isDetecting = false;
 let options = { maxFaces: 1, refineLandmarks: false, flipHorizontal: false };
 
-// Helper to keep internal canvas resolution fast on high-DPI iMac displays
-function getOptimalCanvasSize(scaleFactor = 0.9) {
+// Prevent canvas bloom across Chrome, Safari, Edge, and Firefox
+function getViewportBounds() {
+  const vw = document.documentElement.clientWidth || window.innerWidth;
+  const vh = document.documentElement.clientHeight || window.innerHeight;
+  return { vw, vh };
+}
+
+function getOptimalCanvasSize(scaleFactor = 0.92) {
+  const { vw, vh } = getViewportBounds();
   const maxW = 1280;
-  let targetW = Math.floor(windowWidth * scaleFactor);
-  let targetH = Math.floor(windowHeight * scaleFactor);
+  let targetW = Math.max(320, Math.floor(vw * scaleFactor));
+  let targetH = Math.max(240, Math.floor(vh * scaleFactor));
+
   if (targetW > maxW) {
     const ratio = maxW / targetW;
     targetW = maxW;
     targetH = Math.floor(targetH * ratio);
   }
-  return { w: targetW, h: targetH };
+  return { w: targetW, h: targetH, vw, vh };
 }
 
-function fitCanvasToWindow(scaleFactor = 0.95) {
-  const size = getOptimalCanvasSize(scaleFactor);
-  resizeCanvas(size.w, size.h);
-  const cnv = document.querySelector("canvas");
-  if (cnv) {
-    cnv.style.width = Math.floor(windowWidth * scaleFactor) + "px";
-    cnv.style.height = Math.floor(windowHeight * scaleFactor) + "px";
+function fitCanvasToWindow(scaleFactor = 0.92) {
+  if (!p5Canvas || !p5Canvas.elt) return;
+
+  const { w, h, vw, vh } = getOptimalCanvasSize(scaleFactor);
+  const displayW = Math.floor(vw * scaleFactor);
+  const displayH = Math.floor(vh * scaleFactor);
+
+  if (width !== w || height !== h) {
+    resizeCanvas(w, h, true);
   }
+
+  const elt = p5Canvas.elt;
+  elt.style.position = "fixed";
+  elt.style.left = "50%";
+  elt.style.top = "50%";
+  elt.style.transform = "translate(-50%, -50%)";
+  elt.style.width = displayW + "px";
+  elt.style.height = displayH + "px";
+  elt.style.maxWidth = "96vw";
+  elt.style.maxHeight = "96vh";
+  elt.style.display = "block";
 }
 
 // Setup functions
@@ -159,9 +182,14 @@ function preload() {
 
 function setup() {
   pixelDensity(1);
-  const size = getOptimalCanvasSize(0.9);
-  createCanvas(size.w, size.h);
-  fitCanvasToWindow(0.9);
+  document.documentElement.style.overflow = "hidden";
+  document.body.style.overflow = "hidden";
+  document.body.style.margin = "0";
+  document.body.style.backgroundColor = "#ffffff";
+
+  const size = getOptimalCanvasSize(0.92);
+  p5Canvas = createCanvas(size.w, size.h);
+  fitCanvasToWindow(0.92);
   background(255);
   frameRate(30);
 
@@ -472,7 +500,37 @@ async function loadPuzzleAssets(pNum) {
   sounds = results[0];
   backgroundSound = results[1];
   images = results[2];
-  centroids = images.map((img) => (img ? calculateCentroid(img) : null));
+  centroids = images.map((img) =>
+    img
+      ? typeof calculateCentroid === "function"
+        ? calculateCentroid(img)
+        : computeImageCentroid(img)
+      : null
+  );
+}
+
+function computeImageCentroid(img) {
+  img.loadPixels();
+  let sumX = 0;
+  let sumY = 0;
+  let count = 0;
+  const step = 4;
+  for (let y = 0; y < img.height; y += step) {
+    for (let x = 0; x < img.width; x += step) {
+      const idx = (y * img.width + x) * 4;
+      if (img.pixels[idx + 3] > 20) {
+        sumX += x;
+        sumY += y;
+        count++;
+      }
+    }
+  }
+  if (count === 0) {
+    return { x: width / 2, y: height / 2 };
+  }
+  const cx = (sumX / count / img.width) * width;
+  const cy = (sumY / count / img.height) * height;
+  return { x: cx, y: cy };
 }
 
 function playAllSounds() {
@@ -587,7 +645,7 @@ function updateVolumesBasedOnDistance() {
   }
 }
 
-// Face Tracker Functions (Firefox + Windows + Safari compatible)
+// Face Tracker Functions (Firefox + Windows + Safari + Chrome + Edge compatible)
 // ----
 function gotFaces(results) {
   faces = results || [];
@@ -607,7 +665,6 @@ async function startFaceDetection(onReadyCallback) {
   };
 
   try {
-    // Use native getUserMedia directly so Firefox & Windows cameras never hang on p5 createCapture
     const stream = await navigator.mediaDevices.getUserMedia({
       video: {
         width: { ideal: camWidth },
@@ -626,7 +683,6 @@ async function startFaceDetection(onReadyCallback) {
     webcamElement.setAttribute("webkit-playsinline", "");
     webcamElement.setAttribute("muted", "");
 
-    // Keep element visually invisible WITHOUT display:none so Firefox continuously decodes frames
     webcamElement.style.position = "fixed";
     webcamElement.style.top = "0";
     webcamElement.style.left = "0";
@@ -637,11 +693,8 @@ async function startFaceDetection(onReadyCallback) {
     document.body.appendChild(webcamElement);
 
     webcamElement.srcObject = stream;
-
-    // Explicitly play() so Firefox starts decoding frames immediately after permission is granted
     await webcamElement.play();
 
-    // Wait briefly until valid dimensions are available (with a 2-second failsafe)
     const startTime = performance.now();
     const waitForDimensions = () => {
       if (webcamElement.videoWidth > 0 && webcamElement.videoHeight > 0) {
@@ -685,14 +738,20 @@ function startFirstVideo() {
       }
     } catch (e) {}
 
-    fitCanvasToWindow(0.95);
+    setTimeout(() => {
+      fitCanvasToWindow(0.95);
+    }, 150);
+
     currentState = "startVideo";
     startVideo.play();
   });
 }
 
 function windowResized() {
-  fitCanvasToWindow(0.95);
+  clearTimeout(resizeTimeoutId);
+  resizeTimeoutId = setTimeout(() => {
+    fitCanvasToWindow(fullscreen() ? 0.95 : 0.92);
+  }, 120);
 }
 
 function clearImages() {
