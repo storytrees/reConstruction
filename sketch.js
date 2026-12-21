@@ -439,6 +439,40 @@ function loadImageAsync(path) {
   });
 }
 
+function calculateCentroid(img) {
+  if (!img || !img.width || !img.height) {
+    return { x: width / 2, y: height / 2 };
+  }
+  img.loadPixels();
+  let sumX = 0;
+  let sumY = 0;
+  let count = 0;
+  const step = 4;
+
+  for (let y = 0; y < img.height; y += step) {
+    for (let x = 0; x < img.width; x += step) {
+      const idx = (y * img.width + x) * 4;
+      const alpha = img.pixels[idx + 3];
+      if (alpha > 20) {
+        sumX += x;
+        sumY += y;
+        count++;
+      }
+    }
+  }
+
+  if (count === 0) {
+    return { x: width / 2, y: height / 2 };
+  }
+
+  const offsetX = width / 2 - img.width / 2;
+  const offsetY = height / 2 - img.height / 2;
+  return {
+    x: sumX / count + offsetX,
+    y: sumY / count + offsetY,
+  };
+}
+
 async function loadPuzzleAssets(pNum) {
   const noteKeys = Object.keys(soundsPerNote);
   const baseAngles = [-0.9, -0.45, 0, 0.45, 0.9];
@@ -650,19 +684,19 @@ async function startFaceDetection(onReadyCallback) {
     webcamElement.setAttribute("webkit-playsinline", "");
     webcamElement.setAttribute("muted", "");
 
-    // Keep element visually invisible WITHOUT display:none so Firefox continuously decodes frames
+    // Keep full 320x240 video dimensions off-screen so ml5 faceMesh reads full-res frames
     webcamElement.style.position = "fixed";
-    webcamElement.style.top = "0";
-    webcamElement.style.left = "0";
-    webcamElement.style.width = "1px";
-    webcamElement.style.height = "1px";
-    webcamElement.style.opacity = "0";
+    webcamElement.style.top = "-9999px";
+    webcamElement.style.left = "-9999px";
+    webcamElement.style.width = camWidth + "px";
+    webcamElement.style.height = camHeight + "px";
+    webcamElement.style.opacity = "0.01";
     webcamElement.style.pointerEvents = "none";
     document.body.appendChild(webcamElement);
 
     webcamElement.srcObject = stream;
 
-    // Explicitly play() so Firefox starts decoding frames immediately after permission is granted
+    // Explicitly play() so Firefox & Safari start decoding frames immediately after permission is granted
     await webcamElement.play();
 
     // Wait briefly until valid dimensions are available (with a 2-second failsafe)
