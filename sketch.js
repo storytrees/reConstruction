@@ -19,7 +19,6 @@ let transitionTimeoutId = null;
 let blankScreenTimeoutId = null;
 let isAdvancing = false;
 let isStartingExperience = false;
-let resizeTimer = null;
 
 // Visual Stimuli
 let iconWidth = 100;
@@ -78,49 +77,26 @@ let faceProximityRatio = 0.5;
 let isDetecting = false;
 let options = { maxFaces: 1, refineLandmarks: false, flipHorizontal: false };
 
-// Helper to keep internal canvas resolution fast and constrained on high-DPI displays
-function getOptimalCanvasSize(scaleFactor = 0.95) {
-  const vw =
-    document.documentElement.clientWidth ||
-    window.innerWidth ||
-    windowWidth;
-  const vh =
-    document.documentElement.clientHeight ||
-    window.innerHeight ||
-    windowHeight;
+// Helper to keep internal canvas resolution fast on high-DPI iMac displays
+function getOptimalCanvasSize(scaleFactor = 0.9) {
   const maxW = 1280;
-  let cssW = Math.floor(vw * scaleFactor);
-  let cssH = Math.floor(vh * scaleFactor);
-  let targetW = cssW;
-  let targetH = cssH;
-
+  let targetW = Math.floor(windowWidth * scaleFactor);
+  let targetH = Math.floor(windowHeight * scaleFactor);
   if (targetW > maxW) {
     const ratio = maxW / targetW;
     targetW = maxW;
     targetH = Math.floor(targetH * ratio);
   }
-  return { w: targetW, h: targetH, cssW: cssW, cssH: cssH };
+  return { w: targetW, h: targetH };
 }
 
 function fitCanvasToWindow(scaleFactor = 0.95) {
   const size = getOptimalCanvasSize(scaleFactor);
-  pixelDensity(1);
   resizeCanvas(size.w, size.h);
-
-  document.documentElement.style.overflow = "hidden";
-  document.body.style.overflow = "hidden";
-  document.body.style.margin = "0";
-
   const cnv = document.querySelector("canvas");
   if (cnv) {
-    cnv.style.position = "fixed";
-    cnv.style.top = "50%";
-    cnv.style.left = "50%";
-    cnv.style.transform = "translate(-50%, -50%)";
-    cnv.style.width = size.cssW + "px";
-    cnv.style.height = size.cssH + "px";
-    cnv.style.maxWidth = "100vw";
-    cnv.style.maxHeight = "100vh";
+    cnv.style.width = Math.floor(windowWidth * scaleFactor) + "px";
+    cnv.style.height = Math.floor(windowHeight * scaleFactor) + "px";
   }
 }
 
@@ -439,40 +415,6 @@ function loadImageAsync(path) {
   });
 }
 
-function calculateCentroid(img) {
-  if (!img || !img.width || !img.height) {
-    return { x: width / 2, y: height / 2 };
-  }
-  img.loadPixels();
-  let sumX = 0;
-  let sumY = 0;
-  let count = 0;
-  const step = 4;
-
-  for (let y = 0; y < img.height; y += step) {
-    for (let x = 0; x < img.width; x += step) {
-      const idx = (y * img.width + x) * 4;
-      const alpha = img.pixels[idx + 3];
-      if (alpha > 20) {
-        sumX += x;
-        sumY += y;
-        count++;
-      }
-    }
-  }
-
-  if (count === 0) {
-    return { x: width / 2, y: height / 2 };
-  }
-
-  const offsetX = width / 2 - img.width / 2;
-  const offsetY = height / 2 - img.height / 2;
-  return {
-    x: sumX / count + offsetX,
-    y: sumY / count + offsetY,
-  };
-}
-
 async function loadPuzzleAssets(pNum) {
   const noteKeys = Object.keys(soundsPerNote);
   const baseAngles = [-0.9, -0.45, 0, 0.45, 0.9];
@@ -684,19 +626,19 @@ async function startFaceDetection(onReadyCallback) {
     webcamElement.setAttribute("webkit-playsinline", "");
     webcamElement.setAttribute("muted", "");
 
-    // Keep full 320x240 video dimensions off-screen so ml5 faceMesh reads full-res frames
+    // Keep element visually invisible WITHOUT display:none so Firefox continuously decodes frames
     webcamElement.style.position = "fixed";
-    webcamElement.style.top = "-9999px";
-    webcamElement.style.left = "-9999px";
-    webcamElement.style.width = camWidth + "px";
-    webcamElement.style.height = camHeight + "px";
-    webcamElement.style.opacity = "0.01";
+    webcamElement.style.top = "0";
+    webcamElement.style.left = "0";
+    webcamElement.style.width = "1px";
+    webcamElement.style.height = "1px";
+    webcamElement.style.opacity = "0";
     webcamElement.style.pointerEvents = "none";
     document.body.appendChild(webcamElement);
 
     webcamElement.srcObject = stream;
 
-    // Explicitly play() so Firefox & Safari start decoding frames immediately after permission is granted
+    // Explicitly play() so Firefox starts decoding frames immediately after permission is granted
     await webcamElement.play();
 
     // Wait briefly until valid dimensions are available (with a 2-second failsafe)
@@ -743,19 +685,14 @@ function startFirstVideo() {
       }
     } catch (e) {}
 
-    setTimeout(() => {
-      fitCanvasToWindow(0.95);
-      currentState = "startVideo";
-      startVideo.play();
-    }, 200);
+    fitCanvasToWindow(0.95);
+    currentState = "startVideo";
+    startVideo.play();
   });
 }
 
 function windowResized() {
-  clearTimeout(resizeTimer);
-  resizeTimer = setTimeout(() => {
-    fitCanvasToWindow(0.95);
-  }, 150);
+  fitCanvasToWindow(0.95);
 }
 
 function clearImages() {
