@@ -19,7 +19,6 @@ let transitionTimeoutId = null;
 let blankScreenTimeoutId = null;
 let isAdvancing = false;
 let isStartingExperience = false;
-let statusMessage = "Please allow camera access to begin...";
 
 // Visual Stimuli
 let iconWidth = 100;
@@ -63,11 +62,9 @@ let volumeSettings = {
   Gsharp: 0.2,
 };
 
-// Face Tracking
-let faceMesh = null;
-let faceMeshReady = false;
-let webcamCapture = null;
-let webcamReady = false;
+// Face Tracking (Lightweight 320x240 capture for cross-browser speed)
+let faceMesh;
+let webcamElement = null;
 let camWidth = 320;
 let camHeight = 240;
 let faces = [];
@@ -152,45 +149,21 @@ function preload() {
   );
   envelope.setRange(1.0, 0);
 
-  // Initialize ml5 faceMesh non-blockingly so preload never stalls in Firefox
-  initFaceMeshModel();
-}
-
-function initFaceMeshModel() {
-  if (typeof ml5 === "undefined") {
-    console.warn("ml5 not loaded");
-    return;
+  if (typeof ml5 !== "undefined" && ml5.setBackend) {
+    try {
+      ml5.setBackend("webgl");
+    } catch (e) {}
   }
-  try {
-    faceMesh = ml5.faceMesh(options, () => {
-      faceMeshReady = true;
-      console.log("FaceMesh model ready");
-      if (webcamReady && !isDetecting) {
-        beginDetectionLoop();
-      }
-    });
-  } catch (e) {
-    console.error("Failed to initialize faceMesh:", e);
-  }
+  faceMesh = ml5.faceMesh(options);
 }
 
 function setup() {
   pixelDensity(1);
   const size = getOptimalCanvasSize(0.9);
-  const cnv = createCanvas(size.w, size.h);
+  createCanvas(size.w, size.h);
   fitCanvasToWindow(0.9);
   background(255);
   frameRate(30);
-
-  // Native DOM listeners guarantee Firefox (Windows & Mac) treats clicks/keys as trusted gestures
-  const handleNativeGesture = (e) => {
-    if (currentState === "splashScreen" && !isStartingExperience) {
-      e.preventDefault();
-      startFirstVideo();
-    }
-  };
-  cnv.elt.addEventListener("pointerdown", handleNativeGesture);
-  window.addEventListener("keydown", handleNativeGesture);
 
   loadPuzzleAssets(1).then(() => {
     currentState = "splashScreen";
@@ -215,7 +188,7 @@ function draw() {
       fill(255);
       textAlign(CENTER, CENTER);
       textSize(20);
-      text(statusMessage, width / 2, height / 2);
+      text("Please allow camera access to begin...", width / 2, height / 2);
     }
   } else if (currentState === "startVideo") {
     image(startVideo, 0, 0, width, height);
@@ -229,13 +202,6 @@ function draw() {
     image(endVideo, 0, 0, width, height);
   } else if (currentState === "mainLoop") {
     background(255);
-
-    let activeW =
-      (webcamCapture && webcamCapture.elt && webcamCapture.elt.videoWidth) ||
-      camWidth;
-    let activeH =
-      (webcamCapture && webcamCapture.elt && webcamCapture.elt.videoHeight) ||
-      camHeight;
 
     let face = faces[0];
     if (face) {
@@ -270,10 +236,10 @@ function draw() {
       }
 
       if (cx !== undefined) {
-        targetFaceX = map(cx, 0, activeW, width, 0, true);
-        targetFaceY = map(cy, 0, activeH, 0, height, true);
+        targetFaceX = map(cx, 0, camWidth, width, 0, true);
+        targetFaceY = map(cy, 0, camHeight, 0, height, true);
 
-        let areaFraction = (faceW * faceH) / (activeW * activeH);
+        let areaFraction = (faceW * faceH) / (camWidth * camHeight);
         let linearProx = constrain(
           map(areaFraction, 0.025, 0.16, 0, 1),
           0,
@@ -346,13 +312,17 @@ function draw() {
 // User Interactions
 // -----
 function keyPressed() {
-  if (currentState === "mainLoop" && !isAdvancing) {
+  if (currentState === "splashScreen" && !isStartingExperience) {
+    startFirstVideo();
+  } else if (currentState === "mainLoop" && !isAdvancing) {
     advancePuzzle();
   }
 }
 
 function mouseClicked() {
-  if (currentState === "startVideo") {
+  if (currentState === "splashScreen" && !isStartingExperience) {
+    startFirstVideo();
+  } else if (currentState === "startVideo") {
     startVideo.stop();
     videoEnded();
   } else if (currentState === "endVideo") {
@@ -617,27 +587,13 @@ function updateVolumesBasedOnDistance() {
   }
 }
 
-// Face Tracker Functions (Firefox Windows/Mac + Safari + Chrome compatible)
+// Face Tracker Functions (Firefox + Windows + Safari compatible)
 // ----
 function gotFaces(results) {
   faces = results || [];
 }
 
-function beginDetectionLoop() {
-  if (isDetecting || !faceMesh || !faceMeshReady || !webcamReady || !webcamCapture) {
-    return;
-  }
-  try {
-    isDetecting = true;
-    faceMesh.detectStart(webcamCapture, gotFaces);
-    console.log("FaceMesh detection started");
-  } catch (err) {
-    isDetecting = false;
-    console.error("FaceMesh detectStart error:", err);
-  }
-}
-
-function startFaceDetection(onReadyCallback) {
+async function startFaceDetection(onReadyCallback) {
   faceX = width / 2;
   faceY = height / 2;
   targetFaceX = width / 2;
@@ -647,92 +603,69 @@ function startFaceDetection(onReadyCallback) {
   const finishOnce = () => {
     if (finished) return;
     finished = true;
-    clearTimeout(hardSafetyTimer);
     if (onReadyCallback) onReadyCallback();
   };
 
-  // Hard 5-second failsafe so Firefox can NEVER hang on the grey overlay
-  const hardSafetyTimer = setTimeout(() => {
-    console.warn("Camera startup timed out, proceeding without blocking.");
-    finishOnce();
-  }, 5000);
-
-  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-    statusMessage = "Camera unavailable (requires HTTPS or localhost). Starting...";
-    setTimeout(finishOnce, 800);
-    return;
-  }
-
-  const onCaptureReady = () => {
-    if (webcamReady) return;
-    if (!webcamCapture || !webcamCapture.elt) return;
-
-    const vid = webcamCapture.elt;
-    if (vid.videoWidth > 0 && vid.videoHeight > 0) {
-      camWidth = vid.videoWidth;
-      camHeight = vid.videoHeight;
-      webcamCapture.width = camWidth;
-      webcamCapture.height = camHeight;
-    }
-
-    webcamReady = true;
-    const p = vid.play();
-    if (p && typeof p.catch === "function") {
-      p.catch((e) => console.warn("Webcam play() notice:", e));
-    }
-    beginDetectionLoop();
-    finishOnce();
-  };
-
   try {
-    // Use p5 createCapture so ml5 receives a valid p5.MediaElement
-    webcamCapture = createCapture({ video: true, audio: false }, () => {
-      statusMessage = "Starting camera...";
-      if (webcamCapture && webcamCapture.elt && webcamCapture.elt.readyState >= 2) {
-        onCaptureReady();
-      }
+    // Use native getUserMedia directly so Firefox & Windows cameras never hang on p5 createCapture
+    const stream = await navigator.mediaDevices.getUserMedia({
+      video: {
+        width: { ideal: camWidth },
+        height: { ideal: camHeight },
+      },
+      audio: false,
     });
 
-    webcamCapture.size(camWidth, camHeight);
-    webcamCapture.elt.autoplay = true;
-    webcamCapture.elt.muted = true;
-    webcamCapture.elt.playsInline = true;
-    webcamCapture.elt.setAttribute("autoplay", "");
-    webcamCapture.elt.setAttribute("muted", "");
-    webcamCapture.elt.setAttribute("playsinline", "");
-    webcamCapture.elt.setAttribute("webkit-playsinline", "");
+    webcamElement = document.createElement("video");
+    webcamElement.width = camWidth;
+    webcamElement.height = camHeight;
+    webcamElement.autoplay = true;
+    webcamElement.muted = true;
+    webcamElement.playsInline = true;
+    webcamElement.setAttribute("playsinline", "");
+    webcamElement.setAttribute("webkit-playsinline", "");
+    webcamElement.setAttribute("muted", "");
 
-    // Keep off-screen with non-zero dimensions so Firefox decodes frames without stalling
-    webcamCapture.elt.style.position = "fixed";
-    webcamCapture.elt.style.top = "-9999px";
-    webcamCapture.elt.style.left = "-9999px";
-    webcamCapture.elt.style.width = camWidth + "px";
-    webcamCapture.elt.style.height = camHeight + "px";
-    webcamCapture.elt.style.opacity = "0.01";
-    webcamCapture.elt.style.pointerEvents = "none";
+    // Keep element visually invisible WITHOUT display:none so Firefox continuously decodes frames
+    webcamElement.style.position = "fixed";
+    webcamElement.style.top = "0";
+    webcamElement.style.left = "0";
+    webcamElement.style.width = "1px";
+    webcamElement.style.height = "1px";
+    webcamElement.style.opacity = "0";
+    webcamElement.style.pointerEvents = "none";
+    document.body.appendChild(webcamElement);
 
-    webcamCapture.elt.onloadeddata = onCaptureReady;
+    webcamElement.srcObject = stream;
 
-    // Fallback poll in case loadeddata already fired before handler attachment
-    const readinessPoll = setInterval(() => {
-      if (webcamReady || finished) {
-        clearInterval(readinessPoll);
-        return;
+    // Explicitly play() so Firefox starts decoding frames immediately after permission is granted
+    await webcamElement.play();
+
+    // Wait briefly until valid dimensions are available (with a 2-second failsafe)
+    const startTime = performance.now();
+    const waitForDimensions = () => {
+      if (webcamElement.videoWidth > 0 && webcamElement.videoHeight > 0) {
+        if (!isDetecting) {
+          isDetecting = true;
+          try {
+            faceMesh.detectStart(webcamElement, gotFaces);
+          } catch (err) {
+            console.error("FaceMesh detectStart error:", err);
+          }
+        }
+        finishOnce();
+      } else if (performance.now() - startTime < 2000) {
+        requestAnimationFrame(waitForDimensions);
+      } else {
+        console.warn("Webcam dimensions timeout, proceeding anyway.");
+        finishOnce();
       }
-      if (
-        webcamCapture &&
-        webcamCapture.elt &&
-        webcamCapture.elt.readyState >= 2 &&
-        webcamCapture.elt.videoWidth > 0
-      ) {
-        clearInterval(readinessPoll);
-        onCaptureReady();
-      }
-    }, 150);
+    };
+
+    waitForDimensions();
   } catch (err) {
     console.error("Camera permission or stream error:", err);
-    statusMessage = "Camera access denied or unavailable. Starting...";
-    setTimeout(finishOnce, 800);
+    finishOnce();
   }
 }
 
@@ -741,14 +674,9 @@ function startFaceDetection(onReadyCallback) {
 function startFirstVideo() {
   if (isStartingExperience) return;
   isStartingExperience = true;
-  statusMessage = "Please allow camera access to begin...";
 
-  // 1. Trigger audio synchronously inside the gesture
-  try {
-    userStartAudio();
-  } catch (e) {}
+  userStartAudio();
 
-  // 2. Immediately call createCapture synchronously inside the gesture
   startFaceDetection(() => {
     isStartingExperience = false;
     try {
@@ -759,13 +687,7 @@ function startFirstVideo() {
 
     fitCanvasToWindow(0.95);
     currentState = "startVideo";
-    const vidPlay = startVideo.play();
-    if (vidPlay && typeof vidPlay.catch === "function") {
-      vidPlay.catch(() => {
-        startVideo.elt.muted = true;
-        startVideo.play();
-      });
-    }
+    startVideo.play();
   });
 }
 
@@ -816,16 +738,15 @@ function shuffleArray(array) {
 
 function reset() {
   isDetecting = false;
-  webcamReady = false;
   try {
     if (faceMesh && faceMesh.detectStop) {
       faceMesh.detectStop();
     }
   } catch (e) {}
   try {
-    if (webcamCapture && webcamCapture.elt && webcamCapture.elt.srcObject) {
-      webcamCapture.elt.srcObject.getTracks().forEach((track) => track.stop());
-      webcamCapture.remove();
+    if (webcamElement && webcamElement.srcObject) {
+      webcamElement.srcObject.getTracks().forEach((track) => track.stop());
+      webcamElement.remove();
     }
   } catch (e) {}
   clearSounds();
