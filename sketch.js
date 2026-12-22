@@ -5,6 +5,9 @@ let puzzleTimeSeconds = debug ? 2 : 120;
 let puzzleTransitionTimeSeconds = debug ? 2 : 6;
 let audioFadeInSeconds = 3;
 
+// Visual Scale Controls (Proportional framing for splash screens & videos)
+let splashMarginRatio = 0.90;
+
 // Puzzle Logic
 let currentState = "loading";
 let startVideo;
@@ -13,19 +16,23 @@ let mainLoopStartTime = 0;
 let puzzleNumber = 1;
 let puzzleOrder = [1, 2, 3, 4, 5, 6, 7, 8];
 shuffleArray(puzzleOrder);
-console.log("puzzle order", puzzleOrder);
 
 let transitionTimeoutId = null;
 let blankScreenTimeoutId = null;
+let resizeTimeoutId = null;
 let isAdvancing = false;
 let isStartingExperience = false;
+let isMobileDevice = /Android|iPhone|iPad|iPod/i.test(navigator.userAgent);
+let isEdgeBrowser = /Edg\//i.test(navigator.userAgent);
+let isSafariBrowser = /^((?!chrome|android).)*safari/i.test(navigator.userAgent);
+let isFirefoxBrowser = /Firefox/i.test(navigator.userAgent);
 
 // Visual Stimuli
 let iconWidth = 100;
 let targetIconWidth = 100;
 let iconImage;
 let images = [];
-let centroids = [];
+let centroids = []; // Normalized 0..1 centroids mapped across full-bleed canvas
 
 let alphaValue = 0;
 let visualFadeSpeed = 6;
@@ -62,11 +69,13 @@ let volumeSettings = {
   Gsharp: 0.2,
 };
 
-// Face Tracking (Lightweight 320x240 capture for cross-browser speed)
-let faceMesh;
+// Face Tracking
+let faceMesh = null;
 let webcamElement = null;
-let camWidth = 320;
-let camHeight = 240;
+let camCanvas = null;
+let camCtx = null;
+let camWidth = isMobileDevice ? 240 : 320;
+let camHeight = isMobileDevice ? 180 : 240;
 let faces = [];
 let faceX = 0;
 let faceY = 0;
@@ -75,28 +84,86 @@ let targetFaceY = 0;
 let faceSmoothing = 0.22;
 let faceProximityRatio = 0.5;
 let isDetecting = false;
+let cameraActive = false;
+let lastDetectTime = 0;
+let useMotionFallback = false;
+let prevFrameData = null;
+let consecutiveEmptyDetections = 0;
+let cameraStatusText = "";
+
 let options = { maxFaces: 1, refineLandmarks: false, flipHorizontal: false };
 
-// Helper to keep internal canvas resolution fast on high-DPI iMac displays
-function getOptimalCanvasSize(scaleFactor = 0.9) {
-  const maxW = 1280;
-  let targetW = Math.floor(windowWidth * scaleFactor);
-  let targetH = Math.floor(windowHeight * scaleFactor);
+// Calculate proportional "contain" bounding box inside canvas for splash screens & videos
+function getFittedRect(mediaW, mediaH, marginRatio = splashMarginRatio) {
+  if (!mediaW || !mediaH) {
+    return {
+      x: width * 0.5,
+      y: height * 0.5,
+      w: width * marginRatio,
+      h: height * marginRatio,
+    };
+  }
+  const availW = width * marginRatio;
+  const availH = height * marginRatio;
+  const scaleRatio = Math.min(availW / mediaW, availH / mediaH);
+  const drawW = mediaW * scaleRatio;
+  const drawH = mediaH * scaleRatio;
+  return {
+    x: width * 0.5,
+    y: height * 0.5,
+    w: drawW,
+    h: drawH,
+  };
+}
+
+function drawMediaFit(media, marginRatio = splashMarginRatio) {
+  if (!media) return;
+  const mw =
+    (media.elt && media.elt.videoWidth) ||
+    media.width ||
+    width;
+  const mh =
+    (media.elt && media.elt.videoHeight) ||
+    media.height ||
+    height;
+  const box = getFittedRect(mw, mh, marginRatio);
+  push();
+  imageMode(CENTER);
+  image(media, box.x, box.y, box.w, box.h);
+  pop();
+}
+
+// Enforce strict viewport bounds without scrollbars while letting puzzle layers bloom full-bleed
+function getOptimalCanvasSize() {
+  const maxW = isMobileDevice ? 720 : 1280;
+  const vw = Math.max(320, Math.floor(window.innerWidth));
+  const vh = Math.max(240, Math.floor(window.innerHeight));
+
+  let targetW = vw;
+  let targetH = vh;
+
   if (targetW > maxW) {
     const ratio = maxW / targetW;
     targetW = maxW;
     targetH = Math.floor(targetH * ratio);
   }
-  return { w: targetW, h: targetH };
+  return { w: targetW, h: targetH, cssW: vw, cssH: vh };
 }
 
-function fitCanvasToWindow(scaleFactor = 0.95) {
-  const size = getOptimalCanvasSize(scaleFactor);
+function fitCanvasToWindow() {
+  const size = getOptimalCanvasSize();
   resizeCanvas(size.w, size.h);
   const cnv = document.querySelector("canvas");
   if (cnv) {
-    cnv.style.width = Math.floor(windowWidth * scaleFactor) + "px";
-    cnv.style.height = Math.floor(windowHeight * scaleFactor) + "px";
+    cnv.style.position = "fixed";
+    cnv.style.top = "50%";
+    cnv.style.left = "50%";
+    cnv.style.transform = "translate(-50%, -50%)";
+    cnv.style.width = size.cssW + "px";
+    cnv.style.height = size.cssH + "px";
+    cnv.style.maxWidth = "100vw";
+    cnv.style.maxHeight = "100vh";
+    cnv.style.display = "block";
   }
 }
 
@@ -112,6 +179,8 @@ function preload() {
 
   startVideo = createVideo(["videos/startVideo.mp4"]);
   startVideo.hide();
+  startVideo.elt.preload = "metadata";
+  startVideo.elt.muted = false;
   startVideo.elt.playsInline = true;
   startVideo.elt.setAttribute("playsinline", "");
   startVideo.elt.setAttribute("webkit-playsinline", "");
@@ -127,6 +196,7 @@ function preload() {
 
   endVideo = createVideo(["videos/endVideo.mp4"]);
   endVideo.hide();
+  endVideo.elt.preload = "metadata";
   endVideo.elt.playsInline = true;
   endVideo.elt.setAttribute("playsinline", "");
   endVideo.elt.setAttribute("webkit-playsinline", "");
@@ -140,28 +210,43 @@ function preload() {
     };
   }
 
-  let envelope = new p5.Envelope();
-  envelope.setADSR(
-    audioAttackTime,
-    audioDecayTime,
-    audioSustainLevel,
-    audioReleaseTime
-  );
-  envelope.setRange(1.0, 0);
-
-  if (typeof ml5 !== "undefined" && ml5.setBackend) {
-    try {
-      ml5.setBackend("webgl");
-    } catch (e) {}
+  // Force CPU backend on Safari, Edge, Firefox & Mobile where WebGL float textures stall or output empty arrays
+  if (typeof ml5 !== "undefined") {
+    if (ml5.setBackend) {
+      try {
+        if (
+          isSafariBrowser ||
+          isEdgeBrowser ||
+          isFirefoxBrowser ||
+          isMobileDevice
+        ) {
+          ml5.setBackend("cpu");
+        } else {
+          ml5.setBackend("webgl");
+        }
+      } catch (e) {}
+    }
+    if (typeof ml5.faceMesh === "function") {
+      try {
+        faceMesh = ml5.faceMesh(options);
+      } catch (e) {
+        console.warn("FaceMesh init deferred:", e);
+      }
+    }
   }
-  faceMesh = ml5.faceMesh(options);
 }
 
 function setup() {
+  document.documentElement.style.overflow = "hidden";
+  document.body.style.margin = "0";
+  document.body.style.padding = "0";
+  document.body.style.overflow = "hidden";
+  document.body.style.backgroundColor = "#ffffff";
+
   pixelDensity(1);
-  const size = getOptimalCanvasSize(0.9);
+  const size = getOptimalCanvasSize();
   createCanvas(size.w, size.h);
-  fitCanvasToWindow(0.9);
+  fitCanvasToWindow();
   background(255);
   frameRate(30);
 
@@ -181,9 +266,10 @@ function draw() {
     textSize(20);
     text("Loading...", width / 2, height / 2);
   } else if (currentState === "splashScreen") {
-    image(splashScreenImage, 0, 0, width, height);
+    background(255);
+    drawMediaFit(splashScreenImage, splashMarginRatio);
     if (isStartingExperience) {
-      fill(0, 160);
+      fill(0, 175);
       rect(0, 0, width, height);
       fill(255);
       textAlign(CENTER, CENTER);
@@ -191,21 +277,31 @@ function draw() {
       text("Please allow camera access to begin...", width / 2, height / 2);
     }
   } else if (currentState === "startVideo") {
-    image(startVideo, 0, 0, width, height);
+    background(255);
+    drawMediaFit(startVideo, splashMarginRatio);
   } else if (currentState === "blankScreen") {
-    image(blankScreenImage, 0, 0, width, height);
+    background(255);
+    drawMediaFit(blankScreenImage, splashMarginRatio);
   } else if (currentState === "transition") {
+    background(255);
     if (transitionImages[puzzleNumber + 1]) {
-      image(transitionImages[puzzleNumber + 1], 0, 0, width, height);
+      drawMediaFit(transitionImages[puzzleNumber + 1], splashMarginRatio);
     }
   } else if (currentState === "endVideo") {
-    image(endVideo, 0, 0, width, height);
+    background(255);
+    drawMediaFit(endVideo, splashMarginRatio);
   } else if (currentState === "mainLoop") {
     background(255);
+
+    // Continuously pump webcam frames into our offscreen canvas & vision tracker every frame
+    updateCameraTracking();
 
     let face = faces[0];
     if (face) {
       let cx, cy, faceW, faceH;
+      const vidW = camWidth;
+      const vidH = camHeight;
+
       if (face.box) {
         cx = face.box.xMin + face.box.width * 0.5;
         cy = face.box.yMin + face.box.height * 0.5;
@@ -236,10 +332,16 @@ function draw() {
       }
 
       if (cx !== undefined) {
-        targetFaceX = map(cx, 0, camWidth, width, 0, true);
-        targetFaceY = map(cy, 0, camHeight, 0, height, true);
+        const normX = cx <= 1.0 && faceW <= 1.0 ? cx : cx / vidW;
+        const normY = cy <= 1.0 && faceH <= 1.0 ? cy : cy / vidH;
+        const areaFraction =
+          faceW <= 1.0 && faceH <= 1.0
+            ? faceW * faceH
+            : (faceW * faceH) / (vidW * vidH);
 
-        let areaFraction = (faceW * faceH) / (camWidth * camHeight);
+        targetFaceX = map(normX, 0, 1, width, 0, true);
+        targetFaceY = map(normY, 0, 1, 0, height, true);
+
         let linearProx = constrain(
           map(areaFraction, 0.025, 0.16, 0, 1),
           0,
@@ -248,6 +350,12 @@ function draw() {
         let curvedProx = pow(linearProx, 0.8);
         faceProximityRatio = lerp(faceProximityRatio, curvedProx, 0.18);
         targetIconWidth = map(faceProximityRatio, 0, 1, 35, 115);
+      }
+    } else if (!cameraActive) {
+      // Mouse fallback ONLY when camera access failed or was denied
+      if (mouseX > 0 || mouseY > 0) {
+        targetFaceX = constrain(mouseX, 0, width);
+        targetFaceY = constrain(mouseY, 0, height);
       }
     }
 
@@ -260,24 +368,27 @@ function draw() {
       drawingContext.globalAlpha = alphaValue / 255;
     }
 
-    let normOffsetX = map(faceX, 0, width, -0.5, 0.5) * 200;
+    let normOffsetX = map(faceX, 0, width, -0.5, 0.5) * (width * 0.15);
     let rotation = map(faceY, 0, height, -PI, PI);
     let tscale = map(faceY, 0, height, 0.5, 1.5);
 
+    // Hybrid Aesthetic: Puzzle layers stretch edge-to-edge across the full canvas
     imageMode(CENTER);
     for (let i = 0; i < images.length; i++) {
       if (centroids[i] && images[i]) {
         push();
+        let cxCanvas = centroids[i].nx * width;
+        let cyCanvas = centroids[i].ny * height;
         let displacementX = normOffsetX * (random() - 0.5);
         let displacementY = normOffsetX * (random() - 0.5);
 
-        translate(centroids[i].x, centroids[i].y);
+        translate(cxCanvas, cyCanvas);
         rotate(rotation);
         scale(tscale);
-        translate(-centroids[i].x, -centroids[i].y);
+        translate(-cxCanvas, -cyCanvas);
         translate(displacementX, displacementY);
 
-        image(images[i], width / 2, height / 2);
+        image(images[i], width / 2, height / 2, width, height);
         pop();
       }
     }
@@ -291,13 +402,23 @@ function draw() {
     updateVolumesBasedOnDistance();
 
     if (iconImage) {
+      let scaledIcon = iconWidth * (width / 1280);
+      scaledIcon = constrain(scaledIcon, 28, 120);
       image(
         iconImage,
-        faceX - iconWidth / 2,
-        faceY - iconWidth / 2,
-        iconWidth,
-        iconWidth
+        faceX - scaledIcon / 2,
+        faceY - scaledIcon / 2,
+        scaledIcon,
+        scaledIcon
       );
+    }
+
+    if (debug && cameraStatusText) {
+      fill(80);
+      noStroke();
+      textAlign(LEFT, BOTTOM);
+      textSize(12);
+      text(cameraStatusText, 12, height - 10);
     }
 
     if (
@@ -309,17 +430,9 @@ function draw() {
   }
 }
 
-// User Interactions
+// User Interactions (Desktop + Mobile Touch)
 // -----
-function keyPressed() {
-  if (currentState === "splashScreen" && !isStartingExperience) {
-    startFirstVideo();
-  } else if (currentState === "mainLoop" && !isAdvancing) {
-    advancePuzzle();
-  }
-}
-
-function mouseClicked() {
+function handleStartOrAdvance() {
   if (currentState === "splashScreen" && !isStartingExperience) {
     startFirstVideo();
   } else if (currentState === "startVideo") {
@@ -333,6 +446,24 @@ function mouseClicked() {
   }
 }
 
+function keyPressed() {
+  if (currentState === "splashScreen" && !isStartingExperience) {
+    startFirstVideo();
+  } else if (currentState === "mainLoop" && !isAdvancing) {
+    advancePuzzle();
+  }
+}
+
+function mouseClicked() {
+  if (isMobileDevice) return;
+  handleStartOrAdvance();
+}
+
+function touchStarted() {
+  handleStartOrAdvance();
+  return false;
+}
+
 // Advance puzzle functions
 // -----
 function advancePuzzle() {
@@ -342,7 +473,6 @@ function advancePuzzle() {
   clearTimeout(transitionTimeoutId);
   clearTimeout(blankScreenTimeoutId);
 
-  console.log("AdvancePuzzle called, puzzle number:", puzzleNumber);
   fadeOutAllSounds();
 
   if (puzzleNumber < 8) {
@@ -368,7 +498,6 @@ async function startNextLoop() {
     puzzleNumber++;
     alphaValue = 0;
     smoothNoteVolumes = [0, 0, 0, 0, 0];
-    console.log("New puzzle Number:", puzzleNumber);
 
     if (puzzleNumber <= 8) {
       currentState = "blankScreen";
@@ -387,7 +516,7 @@ async function startNextLoop() {
   }
 }
 
-// Asset Loading (Promise-wrapped + 3D Binaural HRTF Panners)
+// Asset Loading (Memory-safe for iOS/Android + 3D Binaural HRTF Panners)
 // -----
 function loadSoundAsync(path) {
   return new Promise((resolve) => {
@@ -395,7 +524,7 @@ function loadSoundAsync(path) {
       path,
       (snd) => resolve(snd),
       (err) => {
-        console.error("Failed to load sound:", path, err);
+        console.warn("Sound skipped:", path, err);
         resolve(null);
       }
     );
@@ -408,71 +537,96 @@ function loadImageAsync(path) {
       path,
       (img) => resolve(img),
       (err) => {
-        console.error("Failed to load image:", path, err);
+        console.warn("Image skipped:", path, err);
         resolve(null);
       }
     );
   });
 }
 
+// Compute normalized (0..1) center of mass of non-transparent pixels
+function computeNormalizedCentroid(img) {
+  if (!img || !img.width || !img.height) return { nx: 0.5, ny: 0.5 };
+
+  let sampleW = Math.min(160, img.width);
+  let sampleH = Math.max(1, Math.round((img.height / img.width) * sampleW));
+  let gfx = createGraphics(sampleW, sampleH);
+  gfx.pixelDensity(1);
+  gfx.image(img, 0, 0, sampleW, sampleH);
+  gfx.loadPixels();
+
+  let sumX = 0;
+  let sumY = 0;
+  let count = 0;
+  const px = gfx.pixels;
+
+  for (let y = 0; y < sampleH; y++) {
+    for (let x = 0; x < sampleW; x++) {
+      let idx = (y * sampleW + x) * 4;
+      if (px[idx + 3] > 20) {
+        sumX += x;
+        sumY += y;
+        count++;
+      }
+    }
+  }
+
+  gfx.remove();
+
+  if (count === 0) return { nx: 0.5, ny: 0.5 };
+  return {
+    nx: sumX / count / sampleW,
+    ny: sumY / count / sampleH,
+  };
+}
+
 async function loadPuzzleAssets(pNum) {
   const noteKeys = Object.keys(soundsPerNote);
   const baseAngles = [-0.9, -0.45, 0, 0.45, 0.9];
-
-  const soundPromises = noteKeys.map((note, i) => {
-    const range = soundsPerNote[note];
-    const sndNum =
-      range.min + Math.round(Math.random() * (range.max - range.min));
-    const file = "sounds/" + (i + 1) + "_" + note + "_mp3/" + sndNum + ".mp3";
-    return loadSoundAsync(file).then((snd) => {
-      if (snd) {
-        try {
-          let panner = new p5.Panner3D();
-          panner.panner.panningModel = "HRTF";
-          panner.panner.distanceModel = "inverse";
-          panner.panner.refDistance = 1;
-          panner.panner.maxDistance = 100;
-          panner.panner.rolloffFactor = 0.5;
-          panner.set(
-            sin(baseAngles[i]) * 3.5,
-            0,
-            -cos(baseAngles[i]) * 3.5
-          );
-          snd.disconnect();
-          panner.process(snd);
-          panners[i] = panner;
-        } catch (e) {
-          console.warn("Binaural panner fallback to stereo:", e);
-          panners[i] = null;
-        }
-      }
-      return snd;
-    });
-  });
-
-  const bgNum = Math.floor(Math.random() * 11) + 90;
-  const bgFile = "sounds/6_wildcard_ambience/" + bgNum + "_WC.mp3";
-  const bgPromise = loadSoundAsync(bgFile);
 
   const basePath =
     "puzzles/curvilinear" +
     puzzleOrder[pNum - 1] +
     "_SILOUHETTEEXTRACTIONS";
-  const imagePromises = [];
+  const loadedImgs = [];
   for (let i = 1; i <= 5; i++) {
-    imagePromises.push(loadImageAsync(basePath + "/" + i + ".png"));
+    const img = await loadImageAsync(basePath + "/" + i + ".png");
+    loadedImgs.push(img);
   }
+  images = loadedImgs;
+  centroids = images.map((img) => computeNormalizedCentroid(img));
 
-  const results = await Promise.all([
-    Promise.all(soundPromises),
-    bgPromise,
-    Promise.all(imagePromises),
-  ]);
+  const loadedSounds = [];
+  for (let i = 0; i < noteKeys.length; i++) {
+    const note = noteKeys[i];
+    const range = soundsPerNote[note];
+    const sndNum =
+      range.min + Math.round(Math.random() * (range.max - range.min));
+    const file = "sounds/" + (i + 1) + "_" + note + "_mp3/" + sndNum + ".mp3";
+    const snd = await loadSoundAsync(file);
+    if (snd) {
+      try {
+        let panner = new p5.Panner3D();
+        panner.panner.panningModel = isMobileDevice ? "equalpower" : "HRTF";
+        panner.panner.distanceModel = "inverse";
+        panner.panner.refDistance = 1;
+        panner.panner.maxDistance = 100;
+        panner.panner.rolloffFactor = 0.5;
+        panner.set(sin(baseAngles[i]) * 3.5, 0, -cos(baseAngles[i]) * 3.5);
+        snd.disconnect();
+        panner.process(snd);
+        panners[i] = panner;
+      } catch (e) {
+        panners[i] = null;
+      }
+    }
+    loadedSounds.push(snd);
+  }
+  sounds = loadedSounds;
 
-  sounds = results[0];
-  backgroundSound = results[1];
-  images = results[2];
-  centroids = images.map((img) => (img ? calculateCentroid(img) : null));
+  const bgNum = Math.floor(Math.random() * 11) + 90;
+  const bgFile = "sounds/6_wildcard_ambience/" + bgNum + "_WC.mp3";
+  backgroundSound = await loadSoundAsync(bgFile);
 }
 
 function playAllSounds() {
@@ -549,14 +703,16 @@ function updateVolumesBasedOnDistance() {
 
   for (let i = 0; i < centroids.length; i++) {
     if (centroids[i] && sounds[i] && sounds[i].isLoaded()) {
-      let d = dist(faceX, faceY, centroids[i].x, centroids[i].y);
+      let cxCanvas = centroids[i].nx * width;
+      let cyCanvas = centroids[i].ny * height;
+      let d = dist(faceX, faceY, cxCanvas, cyCanvas);
 
       let w = 1 / pow(d + 90, focusSharpness);
       rawWeights[i] = w;
       weightSum += w;
 
       if (panners[i]) {
-        let shapeOffset = map(centroids[i].x, 0, width, -0.35, 0.35, true);
+        let shapeOffset = map(cxCanvas, 0, width, -0.35, 0.35, true);
         let spatialX = constrain(cursorPanX * 0.85 + shapeOffset, -1.2, 1.2);
         let azimuth = spatialX * (PI * 0.55);
         let posX = sin(azimuth) * stageRadius;
@@ -587,10 +743,131 @@ function updateVolumesBasedOnDistance() {
   }
 }
 
-// Face Tracker Functions (Firefox + Windows + Safari compatible)
+// Face Tracker Functions (Synchronized with p5 draw() loop across all OS & browsers)
 // ----
 function gotFaces(results) {
   faces = results || [];
+  if (faces.length > 0) {
+    consecutiveEmptyDetections = 0;
+    useMotionFallback = false;
+    cameraStatusText = "Camera: FaceMesh active";
+  } else {
+    consecutiveEmptyDetections++;
+    if (consecutiveEmptyDetections > 8) {
+      useMotionFallback = true;
+    }
+  }
+}
+
+// Pure-JS camera presence/motion tracker (guaranteed across Safari, Edge, Firefox, iOS & Android)
+function trackCameraPresence(imageData) {
+  const data = imageData.data;
+  const w = imageData.width;
+  const h = imageData.height;
+
+  if (!prevFrameData || prevFrameData.length !== data.length) {
+    prevFrameData = new Uint8ClampedArray(data);
+    return;
+  }
+
+  let sumX = 0;
+  let sumY = 0;
+  let weightSum = 0;
+  let minX = w;
+  let maxX = 0;
+  let minY = h;
+  let maxY = 0;
+
+  for (let y = 0; y < h; y += 2) {
+    for (let x = 0; x < w; x += 2) {
+      const idx = (y * w + x) * 4;
+      const r = data[idx];
+      const g = data[idx + 1];
+      const b = data[idx + 2];
+
+      const diff =
+        Math.abs(r - prevFrameData[idx]) +
+        Math.abs(g - prevFrameData[idx + 1]) +
+        Math.abs(b - prevFrameData[idx + 2]);
+
+      const isWarmSkin =
+        r > 65 && g > 38 && b > 20 && r > g && r > b && r - g > 8;
+      const weight = (diff > 24 ? diff * 1.8 : 0) + (isWarmSkin ? 22 : 0);
+
+      if (weight > 0) {
+        sumX += x * weight;
+        sumY += y * weight;
+        weightSum += weight;
+        if (x < minX) minX = x;
+        if (x > maxX) maxX = x;
+        if (y < minY) minY = y;
+        if (y > maxY) maxY = y;
+      }
+    }
+  }
+
+  prevFrameData.set(data);
+
+  if (weightSum > 250) {
+    const cx = sumX / weightSum;
+    const cy = sumY / weightSum;
+    const spanW = Math.max(24, maxX - minX);
+    const spanH = Math.max(24, maxY - minY);
+
+    faces = [
+      {
+        box: {
+          xMin: cx - spanW * 0.5,
+          yMin: cy - spanH * 0.5,
+          width: spanW,
+          height: spanH,
+        },
+      },
+    ];
+    cameraStatusText = "Camera: Vision centroid active";
+  }
+}
+
+function updateCameraTracking() {
+  if (!cameraActive || !webcamElement || !camCanvas || !camCtx) return;
+
+  if (webcamElement.paused) {
+    webcamElement.play().catch(() => {});
+  }
+
+  if (webcamElement.readyState < 2 || webcamElement.videoWidth === 0) {
+    return;
+  }
+
+  camCtx.drawImage(webcamElement, 0, 0, camWidth, camHeight);
+  const frame = camCtx.getImageData(0, 0, camWidth, camHeight);
+
+  if (
+    useMotionFallback ||
+    isSafariBrowser ||
+    isEdgeBrowser ||
+    isFirefoxBrowser ||
+    isMobileDevice
+  ) {
+    trackCameraPresence(frame);
+  }
+
+  const now = performance.now();
+  const minInterval = isEdgeBrowser || isMobileDevice ? 80 : 50;
+
+  if (faceMesh && !isDetecting && now - lastDetectTime >= minInterval) {
+    lastDetectTime = now;
+    isDetecting = true;
+    try {
+      faceMesh.detect(camCanvas, (results) => {
+        isDetecting = false;
+        gotFaces(results);
+      });
+    } catch (err) {
+      isDetecting = false;
+      useMotionFallback = true;
+    }
+  }
 }
 
 async function startFaceDetection(onReadyCallback) {
@@ -606,19 +883,35 @@ async function startFaceDetection(onReadyCallback) {
     if (onReadyCallback) onReadyCallback();
   };
 
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    cameraActive = false;
+    cameraStatusText = "Camera unavailable (pointer mode)";
+    finishOnce();
+    return;
+  }
+
   try {
-    // Use native getUserMedia directly so Firefox & Windows cameras never hang on p5 createCapture
+    // Broad constraints on desktop Safari/Edge/Firefox prevent OverconstrainedError or virtual-cam rejections
+    const videoConstraints = isMobileDevice
+      ? {
+          facingMode: "user",
+          width: { ideal: camWidth },
+          height: { ideal: camHeight },
+        }
+      : {
+          width: { ideal: camWidth },
+          height: { ideal: camHeight },
+        };
+
     const stream = await navigator.mediaDevices.getUserMedia({
-      video: {
-        width: { ideal: camWidth },
-        height: { ideal: camHeight },
-      },
+      video: videoConstraints,
       audio: false,
     });
 
+    cameraActive = true;
+    cameraStatusText = "Camera connected";
+
     webcamElement = document.createElement("video");
-    webcamElement.width = camWidth;
-    webcamElement.height = camHeight;
     webcamElement.autoplay = true;
     webcamElement.muted = true;
     webcamElement.playsInline = true;
@@ -626,45 +919,42 @@ async function startFaceDetection(onReadyCallback) {
     webcamElement.setAttribute("webkit-playsinline", "");
     webcamElement.setAttribute("muted", "");
 
-    // Keep element visually invisible WITHOUT display:none so Firefox continuously decodes frames
+    // Keep video element inside DOM with non-zero size so Safari/Firefox/Edge continuously decode frames
     webcamElement.style.position = "fixed";
-    webcamElement.style.top = "0";
-    webcamElement.style.left = "0";
-    webcamElement.style.width = "1px";
-    webcamElement.style.height = "1px";
-    webcamElement.style.opacity = "0";
+    webcamElement.style.bottom = "4px";
+    webcamElement.style.right = "4px";
+    webcamElement.style.width = "32px";
+    webcamElement.style.height = "24px";
+    webcamElement.style.opacity = "0.02";
     webcamElement.style.pointerEvents = "none";
+    webcamElement.style.zIndex = "1";
     document.body.appendChild(webcamElement);
 
     webcamElement.srcObject = stream;
 
-    // Explicitly play() so Firefox starts decoding frames immediately after permission is granted
+    await new Promise((resolve) => {
+      webcamElement.onloadeddata = () => resolve();
+      setTimeout(resolve, 1500);
+    });
+
     await webcamElement.play();
 
-    // Wait briefly until valid dimensions are available (with a 2-second failsafe)
-    const startTime = performance.now();
-    const waitForDimensions = () => {
-      if (webcamElement.videoWidth > 0 && webcamElement.videoHeight > 0) {
-        if (!isDetecting) {
-          isDetecting = true;
-          try {
-            faceMesh.detectStart(webcamElement, gotFaces);
-          } catch (err) {
-            console.error("FaceMesh detectStart error:", err);
-          }
-        }
-        finishOnce();
-      } else if (performance.now() - startTime < 2000) {
-        requestAnimationFrame(waitForDimensions);
-      } else {
-        console.warn("Webcam dimensions timeout, proceeding anyway.");
-        finishOnce();
-      }
-    };
+    camCanvas = document.createElement("canvas");
+    camCanvas.width = camWidth;
+    camCanvas.height = camHeight;
+    camCtx = camCanvas.getContext("2d", { willReadFrequently: true });
 
-    waitForDimensions();
+    if (!faceMesh && typeof ml5 !== "undefined" && typeof ml5.faceMesh === "function") {
+      try {
+        faceMesh = ml5.faceMesh(options);
+      } catch (e) {}
+    }
+
+    finishOnce();
   } catch (err) {
-    console.error("Camera permission or stream error:", err);
+    console.warn("Camera permission denied or unavailable:", err);
+    cameraActive = false;
+    cameraStatusText = "Camera denied (pointer mode)";
     finishOnce();
   }
 }
@@ -679,20 +969,19 @@ function startFirstVideo() {
 
   startFaceDetection(() => {
     isStartingExperience = false;
-    try {
-      if (!fullscreen()) {
-        fullscreen(true);
-      }
-    } catch (e) {}
-
-    fitCanvasToWindow(0.95);
+    fitCanvasToWindow();
     currentState = "startVideo";
-    startVideo.play();
+    startVideo.play().catch(() => {
+      videoEnded();
+    });
   });
 }
 
 function windowResized() {
-  fitCanvasToWindow(0.95);
+  clearTimeout(resizeTimeoutId);
+  resizeTimeoutId = setTimeout(() => {
+    fitCanvasToWindow();
+  }, 150);
 }
 
 function clearImages() {
@@ -711,7 +1000,9 @@ function clearImages() {
 
 function playEndVideo() {
   clear();
-  endVideo.play();
+  endVideo.play().catch(() => {
+    reset();
+  });
 }
 
 function videoEnded() {
@@ -738,8 +1029,9 @@ function shuffleArray(array) {
 
 function reset() {
   isDetecting = false;
+  cameraActive = false;
   try {
-    if (faceMesh && faceMesh.detectStop) {
+    if (faceMesh && typeof faceMesh.detectStop === "function") {
       faceMesh.detectStop();
     }
   } catch (e) {}
