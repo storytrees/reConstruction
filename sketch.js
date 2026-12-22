@@ -5,6 +5,10 @@ let puzzleTimeSeconds = debug ? 2 : 120;
 let puzzleTransitionTimeSeconds = debug ? 2 : 6;
 let audioFadeInSeconds = 3;
 
+// Visual Scale Controls (Generous ~88-90% proportional framing with clean white borders)
+let splashMarginRatio = 0.90;
+let puzzleMarginRatio = 0.86;
+
 // Puzzle Logic
 let currentState = "loading";
 let startVideo;
@@ -21,6 +25,7 @@ let isAdvancing = false;
 let isStartingExperience = false;
 let isMobileDevice = /Android|iPhone|iPad|iPod/i.test(navigator.userAgent);
 let isEdgeBrowser = /Edg\//i.test(navigator.userAgent);
+let isSafariBrowser = /^((?!chrome|android).)*safari/i.test(navigator.userAgent);
 
 // Visual Stimuli
 let iconWidth = 100;
@@ -83,9 +88,14 @@ let lastDetectTime = 0;
 let options = { maxFaces: 1, refineLandmarks: false, flipHorizontal: false };
 
 // Calculate proportional "contain" bounding box inside canvas so nothing stretches or overflows
-function getFittedRect(mediaW, mediaH, marginRatio = 0.94) {
+function getFittedRect(mediaW, mediaH, marginRatio = 0.90) {
   if (!mediaW || !mediaH) {
-    return { x: width * 0.5, y: height * 0.5, w: width, h: height };
+    return {
+      x: width * 0.5,
+      y: height * 0.5,
+      w: width * marginRatio,
+      h: height * marginRatio,
+    };
   }
   const availW = width * marginRatio;
   const availH = height * marginRatio;
@@ -100,7 +110,7 @@ function getFittedRect(mediaW, mediaH, marginRatio = 0.94) {
   };
 }
 
-function drawMediaFit(media, marginRatio = 0.96) {
+function drawMediaFit(media, marginRatio = splashMarginRatio) {
   if (!media) return;
   const mw =
     (media.elt && media.elt.videoWidth) ||
@@ -242,7 +252,7 @@ function draw() {
     text("Loading...", width / 2, height / 2);
   } else if (currentState === "splashScreen") {
     background(255);
-    drawMediaFit(splashScreenImage, 0.96);
+    drawMediaFit(splashScreenImage, splashMarginRatio);
     if (isStartingExperience) {
       fill(0, 175);
       rect(0, 0, width, height);
@@ -253,18 +263,18 @@ function draw() {
     }
   } else if (currentState === "startVideo") {
     background(255);
-    drawMediaFit(startVideo, 0.96);
+    drawMediaFit(startVideo, splashMarginRatio);
   } else if (currentState === "blankScreen") {
     background(255);
-    drawMediaFit(blankScreenImage, 0.96);
+    drawMediaFit(blankScreenImage, splashMarginRatio);
   } else if (currentState === "transition") {
     background(255);
     if (transitionImages[puzzleNumber + 1]) {
-      drawMediaFit(transitionImages[puzzleNumber + 1], 0.96);
+      drawMediaFit(transitionImages[puzzleNumber + 1], splashMarginRatio);
     }
   } else if (currentState === "endVideo") {
     background(255);
-    drawMediaFit(endVideo, 0.96);
+    drawMediaFit(endVideo, splashMarginRatio);
   } else if (currentState === "mainLoop") {
     background(255);
 
@@ -318,7 +328,7 @@ function draw() {
         targetIconWidth = map(faceProximityRatio, 0, 1, 35, 115);
       }
     } else if (!cameraActive) {
-      // Fallback pointer tracking if camera permission was denied or unavailable
+      // Fallback pointer tracking only if camera permission was denied or unavailable
       if (mouseX > 0 || mouseY > 0) {
         targetFaceX = constrain(mouseX, 0, width);
         targetFaceY = constrain(mouseY, 0, height);
@@ -334,16 +344,20 @@ function draw() {
       drawingContext.globalAlpha = alphaValue / 255;
     }
 
-    let normOffsetX = map(faceX, 0, width, -0.5, 0.5) * (width * 0.12);
+    let normOffsetX = map(faceX, 0, width, -0.5, 0.5) * (width * 0.11);
     let rotation = map(faceY, 0, height, -PI, PI);
-    let tscale = map(faceY, 0, height, 0.5, 1.35);
+    let tscale = map(faceY, 0, height, 0.55, 1.3);
 
-    // Draw puzzle layers proportionally fitted inside the canvas (with breathing room for rotation/scale)
+    // Draw puzzle layers proportionally fitted inside the canvas (~86% scale with clean white breathing room)
     imageMode(CENTER);
     for (let i = 0; i < images.length; i++) {
       if (centroids[i] && images[i]) {
         push();
-        const box = getFittedRect(images[i].width, images[i].height, 0.82);
+        const box = getFittedRect(
+          images[i].width,
+          images[i].height,
+          puzzleMarginRatio
+        );
         const leftEdge = box.x - box.w * 0.5;
         const topEdge = box.y - box.h * 0.5;
         let cxCanvas = leftEdge + centroids[i].nx * box.w;
@@ -373,7 +387,7 @@ function draw() {
 
     if (iconImage) {
       let scaledIcon = iconWidth * (width / 1280);
-      scaledIcon = constrain(scaledIcon, 28, 120);
+      scaledIcon = constrain(scaledIcon, 26, 110);
       image(
         iconImage,
         faceX - scaledIcon / 2,
@@ -510,7 +524,6 @@ function loadImageAsync(path) {
 function computeNormalizedCentroid(img) {
   if (!img || !img.width || !img.height) return { nx: 0.5, ny: 0.5 };
 
-  // Downsample to 160px max for instant mobile/Edge execution without memory spikes
   let sampleW = Math.min(160, img.width);
   let sampleH = Math.max(1, Math.round((img.height / img.width) * sampleW));
   let gfx = createGraphics(sampleW, sampleH);
@@ -547,7 +560,6 @@ async function loadPuzzleAssets(pNum) {
   const noteKeys = Object.keys(soundsPerNote);
   const baseAngles = [-0.9, -0.45, 0, 0.45, 0.9];
 
-  // Load images first so memory stays clean on iOS/Android
   const basePath =
     "puzzles/curvilinear" +
     puzzleOrder[pNum - 1] +
@@ -560,7 +572,6 @@ async function loadPuzzleAssets(pNum) {
   images = loadedImgs;
   centroids = images.map((img) => computeNormalizedCentroid(img));
 
-  // Load sounds sequentially on mobile to avoid Safari WebAudio decode crashes
   const loadedSounds = [];
   for (let i = 0; i < noteKeys.length; i++) {
     const note = noteKeys[i];
@@ -669,8 +680,13 @@ function updateVolumesBasedOnDistance() {
   for (let i = 0; i < centroids.length; i++) {
     if (centroids[i] && sounds[i] && sounds[i].isLoaded()) {
       const box = images[i]
-        ? getFittedRect(images[i].width, images[i].height, 0.82)
-        : { x: width * 0.5, y: height * 0.5, w: width, h: height };
+        ? getFittedRect(images[i].width, images[i].height, puzzleMarginRatio)
+        : {
+            x: width * 0.5,
+            y: height * 0.5,
+            w: width * puzzleMarginRatio,
+            h: height * puzzleMarginRatio,
+          };
       let cxCanvas = box.x - box.w * 0.5 + centroids[i].nx * box.w;
       let cyCanvas = box.y - box.h * 0.5 + centroids[i].ny * box.h;
       let d = dist(faceX, faceY, cxCanvas, cyCanvas);
@@ -711,7 +727,7 @@ function updateVolumesBasedOnDistance() {
   }
 }
 
-// Face Tracker Functions (Windows Firefox, Edge, Safari, iOS & Android)
+// Face Tracker Functions (Safari + Windows Firefox + Edge + iOS & Android)
 // ----
 function gotFaces(results) {
   faces = results || [];
@@ -721,7 +737,6 @@ function runDetectionLoop() {
   if (!isDetecting || !webcamElement || !faceMesh) return;
 
   const now = performance.now();
-  // Throttle detection on Edge/Mobile to ~15fps so UI & audio never lag
   const minInterval = isEdgeBrowser || isMobileDevice ? 66 : 33;
 
   if (
@@ -768,13 +783,18 @@ async function startFaceDetection(onReadyCallback) {
   }
 
   try {
-    // Simple constraints prevent Edge & Firefox camera rejections
+    // Plain video:true on Safari/macOS prevents OverconstrainedError on iMac cameras
+    const videoConstraints =
+      isSafariBrowser && !isMobileDevice
+        ? true
+        : {
+            facingMode: "user",
+            width: { ideal: camWidth },
+            height: { ideal: camHeight },
+          };
+
     const stream = await navigator.mediaDevices.getUserMedia({
-      video: {
-        facingMode: "user",
-        width: { ideal: camWidth },
-        height: { ideal: camHeight },
-      },
+      video: videoConstraints,
       audio: false,
     });
 
@@ -788,14 +808,15 @@ async function startFaceDetection(onReadyCallback) {
     webcamElement.setAttribute("webkit-playsinline", "");
     webcamElement.setAttribute("muted", "");
 
-    // Keep element in viewport with opacity 0.01 so Firefox & Edge continuously decode frames
+    // Safari throttles tiny 2x2 videos; keep a full-size transparent video element so Safari decodes frames continuously
     webcamElement.style.position = "fixed";
-    webcamElement.style.bottom = "0";
-    webcamElement.style.right = "0";
-    webcamElement.style.width = "2px";
-    webcamElement.style.height = "2px";
-    webcamElement.style.opacity = "0.01";
+    webcamElement.style.top = "0";
+    webcamElement.style.left = "0";
+    webcamElement.style.width = camWidth + "px";
+    webcamElement.style.height = camHeight + "px";
+    webcamElement.style.opacity = "0";
     webcamElement.style.pointerEvents = "none";
+    webcamElement.style.zIndex = "-1";
     document.body.appendChild(webcamElement);
 
     webcamElement.srcObject = stream;
@@ -811,9 +832,14 @@ async function startFaceDetection(onReadyCallback) {
       faceMesh = ml5.faceMesh(options);
     }
 
+    // Use ml5's native detectStart loop (most reliable on Safari), with manual loop fallback
     if (faceMesh && !isDetecting) {
       isDetecting = true;
-      requestAnimationFrame(runDetectionLoop);
+      if (typeof faceMesh.detectStart === "function") {
+        faceMesh.detectStart(webcamElement, gotFaces);
+      } else {
+        requestAnimationFrame(runDetectionLoop);
+      }
     }
 
     finishOnce();
@@ -832,8 +858,6 @@ function startFirstVideo() {
 
   userStartAudio();
 
-  // Do NOT call fullscreen() here — it dismisses Windows Firefox camera prompts
-  // and causes iOS Safari to crash/reject user gestures.
   startFaceDetection(() => {
     isStartingExperience = false;
     fitCanvasToWindow();
@@ -896,6 +920,11 @@ function shuffleArray(array) {
 
 function reset() {
   isDetecting = false;
+  try {
+    if (faceMesh && typeof faceMesh.detectStop === "function") {
+      faceMesh.detectStop();
+    }
+  } catch (e) {}
   try {
     if (webcamElement && webcamElement.srcObject) {
       webcamElement.srcObject.getTracks().forEach((track) => track.stop());
