@@ -5,9 +5,6 @@ let puzzleTimeSeconds = debug ? 2 : 120;
 let puzzleTransitionTimeSeconds = debug ? 2 : 6;
 let audioFadeInSeconds = 3;
 
-// Visual Scale Controls (Proportional framing for splash screens & videos)
-let splashMarginRatio = 0.90;
-
 // Puzzle Logic
 let currentState = "loading";
 let startVideo;
@@ -93,47 +90,7 @@ let cameraStatusText = "";
 
 let options = { maxFaces: 1, refineLandmarks: false, flipHorizontal: false };
 
-// Calculate proportional "contain" bounding box inside canvas for splash screens & videos
-function getFittedRect(mediaW, mediaH, marginRatio = splashMarginRatio) {
-  if (!mediaW || !mediaH) {
-    return {
-      x: width * 0.5,
-      y: height * 0.5,
-      w: width * marginRatio,
-      h: height * marginRatio,
-    };
-  }
-  const availW = width * marginRatio;
-  const availH = height * marginRatio;
-  const scaleRatio = Math.min(availW / mediaW, availH / mediaH);
-  const drawW = mediaW * scaleRatio;
-  const drawH = mediaH * scaleRatio;
-  return {
-    x: width * 0.5,
-    y: height * 0.5,
-    w: drawW,
-    h: drawH,
-  };
-}
-
-function drawMediaFit(media, marginRatio = splashMarginRatio) {
-  if (!media) return;
-  const mw =
-    (media.elt && media.elt.videoWidth) ||
-    media.width ||
-    width;
-  const mh =
-    (media.elt && media.elt.videoHeight) ||
-    media.height ||
-    height;
-  const box = getFittedRect(mw, mh, marginRatio);
-  push();
-  imageMode(CENTER);
-  image(media, box.x, box.y, box.w, box.h);
-  pop();
-}
-
-// Enforce strict viewport bounds without scrollbars while letting puzzle layers bloom full-bleed
+// Enforce strict viewport bounds while allowing full-bleed edge-to-edge canvas bloom
 function getOptimalCanvasSize() {
   const maxW = isMobileDevice ? 720 : 1280;
   const vw = Math.max(320, Math.floor(window.innerWidth));
@@ -266,8 +223,9 @@ function draw() {
     textSize(20);
     text("Loading...", width / 2, height / 2);
   } else if (currentState === "splashScreen") {
-    background(255);
-    drawMediaFit(splashScreenImage, splashMarginRatio);
+    if (splashScreenImage) {
+      image(splashScreenImage, 0, 0, width, height);
+    }
     if (isStartingExperience) {
       fill(0, 175);
       rect(0, 0, width, height);
@@ -277,19 +235,19 @@ function draw() {
       text("Please allow camera access to begin...", width / 2, height / 2);
     }
   } else if (currentState === "startVideo") {
-    background(255);
-    drawMediaFit(startVideo, splashMarginRatio);
+    image(startVideo, 0, 0, width, height);
   } else if (currentState === "blankScreen") {
-    background(255);
-    drawMediaFit(blankScreenImage, splashMarginRatio);
+    if (blankScreenImage) {
+      image(blankScreenImage, 0, 0, width, height);
+    } else {
+      background(255);
+    }
   } else if (currentState === "transition") {
-    background(255);
     if (transitionImages[puzzleNumber + 1]) {
-      drawMediaFit(transitionImages[puzzleNumber + 1], splashMarginRatio);
+      image(transitionImages[puzzleNumber + 1], 0, 0, width, height);
     }
   } else if (currentState === "endVideo") {
-    background(255);
-    drawMediaFit(endVideo, splashMarginRatio);
+    image(endVideo, 0, 0, width, height);
   } else if (currentState === "mainLoop") {
     background(255);
 
@@ -372,7 +330,7 @@ function draw() {
     let rotation = map(faceY, 0, height, -PI, PI);
     let tscale = map(faceY, 0, height, 0.5, 1.5);
 
-    // Hybrid Aesthetic: Puzzle layers stretch edge-to-edge across the full canvas
+    // Full-bleed edge-to-edge canvas bloom aesthetic
     imageMode(CENTER);
     for (let i = 0; i < images.length; i++) {
       if (centroids[i] && images[i]) {
