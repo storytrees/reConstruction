@@ -13,19 +13,21 @@ let mainLoopStartTime = 0;
 let puzzleNumber = 1;
 let puzzleOrder = [1, 2, 3, 4, 5, 6, 7, 8];
 shuffleArray(puzzleOrder);
-console.log("puzzle order", puzzleOrder);
 
 let transitionTimeoutId = null;
 let blankScreenTimeoutId = null;
+let resizeTimeoutId = null;
 let isAdvancing = false;
 let isStartingExperience = false;
+let isMobileDevice = /Android|iPhone|iPad|iPod/i.test(navigator.userAgent);
+let isEdgeBrowser = /Edg\//i.test(navigator.userAgent);
 
 // Visual Stimuli
 let iconWidth = 100;
 let targetIconWidth = 100;
 let iconImage;
 let images = [];
-let centroids = [];
+let centroids = []; // Normalized 0..1 centroids so proportions never bloom
 
 let alphaValue = 0;
 let visualFadeSpeed = 6;
@@ -62,11 +64,11 @@ let volumeSettings = {
   Gsharp: 0.2,
 };
 
-// Face Tracking (Lightweight 320x240 capture for cross-browser speed)
-let faceMesh;
+// Face Tracking
+let faceMesh = null;
 let webcamElement = null;
-let camWidth = 320;
-let camHeight = 240;
+let camWidth = isMobileDevice ? 240 : 320;
+let camHeight = isMobileDevice ? 180 : 240;
 let faces = [];
 let faceX = 0;
 let faceY = 0;
@@ -75,28 +77,77 @@ let targetFaceY = 0;
 let faceSmoothing = 0.22;
 let faceProximityRatio = 0.5;
 let isDetecting = false;
+let cameraActive = false;
+let lastDetectTime = 0;
+
 let options = { maxFaces: 1, refineLandmarks: false, flipHorizontal: false };
 
-// Helper to keep internal canvas resolution fast on high-DPI iMac displays
-function getOptimalCanvasSize(scaleFactor = 0.9) {
-  const maxW = 1280;
-  let targetW = Math.floor(windowWidth * scaleFactor);
-  let targetH = Math.floor(windowHeight * scaleFactor);
+// Calculate proportional "contain" bounding box inside canvas so nothing stretches or overflows
+function getFittedRect(mediaW, mediaH, marginRatio = 0.94) {
+  if (!mediaW || !mediaH) {
+    return { x: width * 0.5, y: height * 0.5, w: width, h: height };
+  }
+  const availW = width * marginRatio;
+  const availH = height * marginRatio;
+  const scaleRatio = Math.min(availW / mediaW, availH / mediaH);
+  const drawW = mediaW * scaleRatio;
+  const drawH = mediaH * scaleRatio;
+  return {
+    x: width * 0.5,
+    y: height * 0.5,
+    w: drawW,
+    h: drawH,
+  };
+}
+
+function drawMediaFit(media, marginRatio = 0.96) {
+  if (!media) return;
+  const mw =
+    (media.elt && media.elt.videoWidth) ||
+    media.width ||
+    width;
+  const mh =
+    (media.elt && media.elt.videoHeight) ||
+    media.height ||
+    height;
+  const box = getFittedRect(mw, mh, marginRatio);
+  push();
+  imageMode(CENTER);
+  image(media, box.x, box.y, box.w, box.h);
+  pop();
+}
+
+// Enforce strict viewport bounds without blooming or scrollbars
+function getOptimalCanvasSize() {
+  const maxW = isMobileDevice ? 720 : 1280;
+  const vw = Math.max(320, Math.floor(window.innerWidth));
+  const vh = Math.max(240, Math.floor(window.innerHeight));
+
+  let targetW = vw;
+  let targetH = vh;
+
   if (targetW > maxW) {
     const ratio = maxW / targetW;
     targetW = maxW;
     targetH = Math.floor(targetH * ratio);
   }
-  return { w: targetW, h: targetH };
+  return { w: targetW, h: targetH, cssW: vw, cssH: vh };
 }
 
-function fitCanvasToWindow(scaleFactor = 0.95) {
-  const size = getOptimalCanvasSize(scaleFactor);
+function fitCanvasToWindow() {
+  const size = getOptimalCanvasSize();
   resizeCanvas(size.w, size.h);
   const cnv = document.querySelector("canvas");
   if (cnv) {
-    cnv.style.width = Math.floor(windowWidth * scaleFactor) + "px";
-    cnv.style.height = Math.floor(windowHeight * scaleFactor) + "px";
+    cnv.style.position = "fixed";
+    cnv.style.top = "50%";
+    cnv.style.left = "50%";
+    cnv.style.transform = "translate(-50%, -50%)";
+    cnv.style.width = size.cssW + "px";
+    cnv.style.height = size.cssH + "px";
+    cnv.style.maxWidth = "100vw";
+    cnv.style.maxHeight = "100vh";
+    cnv.style.display = "block";
   }
 }
 
@@ -112,6 +163,8 @@ function preload() {
 
   startVideo = createVideo(["videos/startVideo.mp4"]);
   startVideo.hide();
+  startVideo.elt.preload = "metadata";
+  startVideo.elt.muted = false;
   startVideo.elt.playsInline = true;
   startVideo.elt.setAttribute("playsinline", "");
   startVideo.elt.setAttribute("webkit-playsinline", "");
@@ -127,6 +180,7 @@ function preload() {
 
   endVideo = createVideo(["videos/endVideo.mp4"]);
   endVideo.hide();
+  endVideo.elt.preload = "metadata";
   endVideo.elt.playsInline = true;
   endVideo.elt.setAttribute("playsinline", "");
   endVideo.elt.setAttribute("webkit-playsinline", "");
@@ -140,28 +194,34 @@ function preload() {
     };
   }
 
-  let envelope = new p5.Envelope();
-  envelope.setADSR(
-    audioAttackTime,
-    audioDecayTime,
-    audioSustainLevel,
-    audioReleaseTime
-  );
-  envelope.setRange(1.0, 0);
-
-  if (typeof ml5 !== "undefined" && ml5.setBackend) {
+  // Edge & mobile devices suffer severe WebGL shader stalls; prefer safe backend
+  if (typeof ml5 !== "undefined") {
+    if (ml5.setBackend) {
+      try {
+        if (!isEdgeBrowser && !isMobileDevice) {
+          ml5.setBackend("webgl");
+        }
+      } catch (e) {}
+    }
     try {
-      ml5.setBackend("webgl");
-    } catch (e) {}
+      faceMesh = ml5.faceMesh(options);
+    } catch (e) {
+      console.warn("FaceMesh init deferred:", e);
+    }
   }
-  faceMesh = ml5.faceMesh(options);
 }
 
 function setup() {
+  document.documentElement.style.overflow = "hidden";
+  document.body.style.margin = "0";
+  document.body.style.padding = "0";
+  document.body.style.overflow = "hidden";
+  document.body.style.backgroundColor = "#ffffff";
+
   pixelDensity(1);
-  const size = getOptimalCanvasSize(0.9);
+  const size = getOptimalCanvasSize();
   createCanvas(size.w, size.h);
-  fitCanvasToWindow(0.9);
+  fitCanvasToWindow();
   background(255);
   frameRate(30);
 
@@ -181,9 +241,10 @@ function draw() {
     textSize(20);
     text("Loading...", width / 2, height / 2);
   } else if (currentState === "splashScreen") {
-    image(splashScreenImage, 0, 0, width, height);
+    background(255);
+    drawMediaFit(splashScreenImage, 0.96);
     if (isStartingExperience) {
-      fill(0, 160);
+      fill(0, 175);
       rect(0, 0, width, height);
       fill(255);
       textAlign(CENTER, CENTER);
@@ -191,21 +252,28 @@ function draw() {
       text("Please allow camera access to begin...", width / 2, height / 2);
     }
   } else if (currentState === "startVideo") {
-    image(startVideo, 0, 0, width, height);
+    background(255);
+    drawMediaFit(startVideo, 0.96);
   } else if (currentState === "blankScreen") {
-    image(blankScreenImage, 0, 0, width, height);
+    background(255);
+    drawMediaFit(blankScreenImage, 0.96);
   } else if (currentState === "transition") {
+    background(255);
     if (transitionImages[puzzleNumber + 1]) {
-      image(transitionImages[puzzleNumber + 1], 0, 0, width, height);
+      drawMediaFit(transitionImages[puzzleNumber + 1], 0.96);
     }
   } else if (currentState === "endVideo") {
-    image(endVideo, 0, 0, width, height);
+    background(255);
+    drawMediaFit(endVideo, 0.96);
   } else if (currentState === "mainLoop") {
     background(255);
 
     let face = faces[0];
     if (face) {
       let cx, cy, faceW, faceH;
+      const vidW = (webcamElement && webcamElement.videoWidth) || camWidth;
+      const vidH = (webcamElement && webcamElement.videoHeight) || camHeight;
+
       if (face.box) {
         cx = face.box.xMin + face.box.width * 0.5;
         cy = face.box.yMin + face.box.height * 0.5;
@@ -236,10 +304,10 @@ function draw() {
       }
 
       if (cx !== undefined) {
-        targetFaceX = map(cx, 0, camWidth, width, 0, true);
-        targetFaceY = map(cy, 0, camHeight, 0, height, true);
+        targetFaceX = map(cx, 0, vidW, width, 0, true);
+        targetFaceY = map(cy, 0, vidH, 0, height, true);
 
-        let areaFraction = (faceW * faceH) / (camWidth * camHeight);
+        let areaFraction = (faceW * faceH) / (vidW * vidH);
         let linearProx = constrain(
           map(areaFraction, 0.025, 0.16, 0, 1),
           0,
@@ -248,6 +316,12 @@ function draw() {
         let curvedProx = pow(linearProx, 0.8);
         faceProximityRatio = lerp(faceProximityRatio, curvedProx, 0.18);
         targetIconWidth = map(faceProximityRatio, 0, 1, 35, 115);
+      }
+    } else if (!cameraActive) {
+      // Fallback pointer tracking if camera permission was denied or unavailable
+      if (mouseX > 0 || mouseY > 0) {
+        targetFaceX = constrain(mouseX, 0, width);
+        targetFaceY = constrain(mouseY, 0, height);
       }
     }
 
@@ -260,24 +334,31 @@ function draw() {
       drawingContext.globalAlpha = alphaValue / 255;
     }
 
-    let normOffsetX = map(faceX, 0, width, -0.5, 0.5) * 200;
+    let normOffsetX = map(faceX, 0, width, -0.5, 0.5) * (width * 0.12);
     let rotation = map(faceY, 0, height, -PI, PI);
-    let tscale = map(faceY, 0, height, 0.5, 1.5);
+    let tscale = map(faceY, 0, height, 0.5, 1.35);
 
+    // Draw puzzle layers proportionally fitted inside the canvas (with breathing room for rotation/scale)
     imageMode(CENTER);
     for (let i = 0; i < images.length; i++) {
       if (centroids[i] && images[i]) {
         push();
+        const box = getFittedRect(images[i].width, images[i].height, 0.82);
+        const leftEdge = box.x - box.w * 0.5;
+        const topEdge = box.y - box.h * 0.5;
+        let cxCanvas = leftEdge + centroids[i].nx * box.w;
+        let cyCanvas = topEdge + centroids[i].ny * box.h;
+
         let displacementX = normOffsetX * (random() - 0.5);
         let displacementY = normOffsetX * (random() - 0.5);
 
-        translate(centroids[i].x, centroids[i].y);
+        translate(cxCanvas, cyCanvas);
         rotate(rotation);
         scale(tscale);
-        translate(-centroids[i].x, -centroids[i].y);
+        translate(-cxCanvas, -cyCanvas);
         translate(displacementX, displacementY);
 
-        image(images[i], width / 2, height / 2);
+        image(images[i], box.x, box.y, box.w, box.h);
         pop();
       }
     }
@@ -291,12 +372,14 @@ function draw() {
     updateVolumesBasedOnDistance();
 
     if (iconImage) {
+      let scaledIcon = iconWidth * (width / 1280);
+      scaledIcon = constrain(scaledIcon, 28, 120);
       image(
         iconImage,
-        faceX - iconWidth / 2,
-        faceY - iconWidth / 2,
-        iconWidth,
-        iconWidth
+        faceX - scaledIcon / 2,
+        faceY - scaledIcon / 2,
+        scaledIcon,
+        scaledIcon
       );
     }
 
@@ -309,17 +392,9 @@ function draw() {
   }
 }
 
-// User Interactions
+// User Interactions (Desktop + Mobile Touch)
 // -----
-function keyPressed() {
-  if (currentState === "splashScreen" && !isStartingExperience) {
-    startFirstVideo();
-  } else if (currentState === "mainLoop" && !isAdvancing) {
-    advancePuzzle();
-  }
-}
-
-function mouseClicked() {
+function handleStartOrAdvance() {
   if (currentState === "splashScreen" && !isStartingExperience) {
     startFirstVideo();
   } else if (currentState === "startVideo") {
@@ -333,6 +408,24 @@ function mouseClicked() {
   }
 }
 
+function keyPressed() {
+  if (currentState === "splashScreen" && !isStartingExperience) {
+    startFirstVideo();
+  } else if (currentState === "mainLoop" && !isAdvancing) {
+    advancePuzzle();
+  }
+}
+
+function mouseClicked() {
+  if (isMobileDevice) return; // Handled by touchStarted on mobile
+  handleStartOrAdvance();
+}
+
+function touchStarted() {
+  handleStartOrAdvance();
+  return false;
+}
+
 // Advance puzzle functions
 // -----
 function advancePuzzle() {
@@ -342,7 +435,6 @@ function advancePuzzle() {
   clearTimeout(transitionTimeoutId);
   clearTimeout(blankScreenTimeoutId);
 
-  console.log("AdvancePuzzle called, puzzle number:", puzzleNumber);
   fadeOutAllSounds();
 
   if (puzzleNumber < 8) {
@@ -368,7 +460,6 @@ async function startNextLoop() {
     puzzleNumber++;
     alphaValue = 0;
     smoothNoteVolumes = [0, 0, 0, 0, 0];
-    console.log("New puzzle Number:", puzzleNumber);
 
     if (puzzleNumber <= 8) {
       currentState = "blankScreen";
@@ -387,7 +478,7 @@ async function startNextLoop() {
   }
 }
 
-// Asset Loading (Promise-wrapped + 3D Binaural HRTF Panners)
+// Asset Loading (Memory-safe for iOS/Android + 3D Binaural HRTF Panners)
 // -----
 function loadSoundAsync(path) {
   return new Promise((resolve) => {
@@ -395,7 +486,7 @@ function loadSoundAsync(path) {
       path,
       (snd) => resolve(snd),
       (err) => {
-        console.error("Failed to load sound:", path, err);
+        console.warn("Sound skipped:", path, err);
         resolve(null);
       }
     );
@@ -408,71 +499,99 @@ function loadImageAsync(path) {
       path,
       (img) => resolve(img),
       (err) => {
-        console.error("Failed to load image:", path, err);
+        console.warn("Image skipped:", path, err);
         resolve(null);
       }
     );
   });
 }
 
+// Compute normalized (0..1) center of mass of non-transparent pixels
+function computeNormalizedCentroid(img) {
+  if (!img || !img.width || !img.height) return { nx: 0.5, ny: 0.5 };
+
+  // Downsample to 160px max for instant mobile/Edge execution without memory spikes
+  let sampleW = Math.min(160, img.width);
+  let sampleH = Math.max(1, Math.round((img.height / img.width) * sampleW));
+  let gfx = createGraphics(sampleW, sampleH);
+  gfx.pixelDensity(1);
+  gfx.image(img, 0, 0, sampleW, sampleH);
+  gfx.loadPixels();
+
+  let sumX = 0;
+  let sumY = 0;
+  let count = 0;
+  const px = gfx.pixels;
+
+  for (let y = 0; y < sampleH; y++) {
+    for (let x = 0; x < sampleW; x++) {
+      let idx = (y * sampleW + x) * 4;
+      if (px[idx + 3] > 20) {
+        sumX += x;
+        sumY += y;
+        count++;
+      }
+    }
+  }
+
+  gfx.remove();
+
+  if (count === 0) return { nx: 0.5, ny: 0.5 };
+  return {
+    nx: sumX / count / sampleW,
+    ny: sumY / count / sampleH,
+  };
+}
+
 async function loadPuzzleAssets(pNum) {
   const noteKeys = Object.keys(soundsPerNote);
   const baseAngles = [-0.9, -0.45, 0, 0.45, 0.9];
 
-  const soundPromises = noteKeys.map((note, i) => {
-    const range = soundsPerNote[note];
-    const sndNum =
-      range.min + Math.round(Math.random() * (range.max - range.min));
-    const file = "sounds/" + (i + 1) + "_" + note + "_mp3/" + sndNum + ".mp3";
-    return loadSoundAsync(file).then((snd) => {
-      if (snd) {
-        try {
-          let panner = new p5.Panner3D();
-          panner.panner.panningModel = "HRTF";
-          panner.panner.distanceModel = "inverse";
-          panner.panner.refDistance = 1;
-          panner.panner.maxDistance = 100;
-          panner.panner.rolloffFactor = 0.5;
-          panner.set(
-            sin(baseAngles[i]) * 3.5,
-            0,
-            -cos(baseAngles[i]) * 3.5
-          );
-          snd.disconnect();
-          panner.process(snd);
-          panners[i] = panner;
-        } catch (e) {
-          console.warn("Binaural panner fallback to stereo:", e);
-          panners[i] = null;
-        }
-      }
-      return snd;
-    });
-  });
-
-  const bgNum = Math.floor(Math.random() * 11) + 90;
-  const bgFile = "sounds/6_wildcard_ambience/" + bgNum + "_WC.mp3";
-  const bgPromise = loadSoundAsync(bgFile);
-
+  // Load images first so memory stays clean on iOS/Android
   const basePath =
     "puzzles/curvilinear" +
     puzzleOrder[pNum - 1] +
     "_SILOUHETTEEXTRACTIONS";
-  const imagePromises = [];
+  const loadedImgs = [];
   for (let i = 1; i <= 5; i++) {
-    imagePromises.push(loadImageAsync(basePath + "/" + i + ".png"));
+    const img = await loadImageAsync(basePath + "/" + i + ".png");
+    loadedImgs.push(img);
   }
+  images = loadedImgs;
+  centroids = images.map((img) => computeNormalizedCentroid(img));
 
-  const results = await Promise.all([
-    Promise.all(soundPromises),
-    bgPromise,
-    Promise.all(imagePromises),
-  ]);
+  // Load sounds sequentially on mobile to avoid Safari WebAudio decode crashes
+  const loadedSounds = [];
+  for (let i = 0; i < noteKeys.length; i++) {
+    const note = noteKeys[i];
+    const range = soundsPerNote[note];
+    const sndNum =
+      range.min + Math.round(Math.random() * (range.max - range.min));
+    const file = "sounds/" + (i + 1) + "_" + note + "_mp3/" + sndNum + ".mp3";
+    const snd = await loadSoundAsync(file);
+    if (snd) {
+      try {
+        let panner = new p5.Panner3D();
+        panner.panner.panningModel = isMobileDevice ? "equalpower" : "HRTF";
+        panner.panner.distanceModel = "inverse";
+        panner.panner.refDistance = 1;
+        panner.panner.maxDistance = 100;
+        panner.panner.rolloffFactor = 0.5;
+        panner.set(sin(baseAngles[i]) * 3.5, 0, -cos(baseAngles[i]) * 3.5);
+        snd.disconnect();
+        panner.process(snd);
+        panners[i] = panner;
+      } catch (e) {
+        panners[i] = null;
+      }
+    }
+    loadedSounds.push(snd);
+  }
+  sounds = loadedSounds;
 
-  sounds = results[0];
-  backgroundSound = results[1];
-  images = results[2];
-  centroids = images.map((img) => (img ? calculateCentroid(img) : null));
+  const bgNum = Math.floor(Math.random() * 11) + 90;
+  const bgFile = "sounds/6_wildcard_ambience/" + bgNum + "_WC.mp3";
+  backgroundSound = await loadSoundAsync(bgFile);
 }
 
 function playAllSounds() {
@@ -549,14 +668,19 @@ function updateVolumesBasedOnDistance() {
 
   for (let i = 0; i < centroids.length; i++) {
     if (centroids[i] && sounds[i] && sounds[i].isLoaded()) {
-      let d = dist(faceX, faceY, centroids[i].x, centroids[i].y);
+      const box = images[i]
+        ? getFittedRect(images[i].width, images[i].height, 0.82)
+        : { x: width * 0.5, y: height * 0.5, w: width, h: height };
+      let cxCanvas = box.x - box.w * 0.5 + centroids[i].nx * box.w;
+      let cyCanvas = box.y - box.h * 0.5 + centroids[i].ny * box.h;
+      let d = dist(faceX, faceY, cxCanvas, cyCanvas);
 
       let w = 1 / pow(d + 90, focusSharpness);
       rawWeights[i] = w;
       weightSum += w;
 
       if (panners[i]) {
-        let shapeOffset = map(centroids[i].x, 0, width, -0.35, 0.35, true);
+        let shapeOffset = map(cxCanvas, 0, width, -0.35, 0.35, true);
         let spatialX = constrain(cursorPanX * 0.85 + shapeOffset, -1.2, 1.2);
         let azimuth = spatialX * (PI * 0.55);
         let posX = sin(azimuth) * stageRadius;
@@ -587,10 +711,41 @@ function updateVolumesBasedOnDistance() {
   }
 }
 
-// Face Tracker Functions (Firefox + Windows + Safari compatible)
+// Face Tracker Functions (Windows Firefox, Edge, Safari, iOS & Android)
 // ----
 function gotFaces(results) {
   faces = results || [];
+}
+
+function runDetectionLoop() {
+  if (!isDetecting || !webcamElement || !faceMesh) return;
+
+  const now = performance.now();
+  // Throttle detection on Edge/Mobile to ~15fps so UI & audio never lag
+  const minInterval = isEdgeBrowser || isMobileDevice ? 66 : 33;
+
+  if (
+    now - lastDetectTime >= minInterval &&
+    webcamElement.readyState >= 2 &&
+    webcamElement.videoWidth > 0
+  ) {
+    lastDetectTime = now;
+    try {
+      faceMesh.detect(webcamElement, (results) => {
+        gotFaces(results);
+        if (isDetecting) {
+          requestAnimationFrame(runDetectionLoop);
+        }
+      });
+      return;
+    } catch (err) {
+      console.warn("FaceMesh frame error:", err);
+    }
+  }
+
+  if (isDetecting) {
+    requestAnimationFrame(runDetectionLoop);
+  }
 }
 
 async function startFaceDetection(onReadyCallback) {
@@ -606,19 +761,26 @@ async function startFaceDetection(onReadyCallback) {
     if (onReadyCallback) onReadyCallback();
   };
 
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    console.warn("getUserMedia unavailable; using pointer fallback.");
+    finishOnce();
+    return;
+  }
+
   try {
-    // Use native getUserMedia directly so Firefox & Windows cameras never hang on p5 createCapture
+    // Simple constraints prevent Edge & Firefox camera rejections
     const stream = await navigator.mediaDevices.getUserMedia({
       video: {
+        facingMode: "user",
         width: { ideal: camWidth },
         height: { ideal: camHeight },
       },
       audio: false,
     });
 
+    cameraActive = true;
+
     webcamElement = document.createElement("video");
-    webcamElement.width = camWidth;
-    webcamElement.height = camHeight;
     webcamElement.autoplay = true;
     webcamElement.muted = true;
     webcamElement.playsInline = true;
@@ -626,45 +788,38 @@ async function startFaceDetection(onReadyCallback) {
     webcamElement.setAttribute("webkit-playsinline", "");
     webcamElement.setAttribute("muted", "");
 
-    // Keep element visually invisible WITHOUT display:none so Firefox continuously decodes frames
+    // Keep element in viewport with opacity 0.01 so Firefox & Edge continuously decode frames
     webcamElement.style.position = "fixed";
-    webcamElement.style.top = "0";
-    webcamElement.style.left = "0";
-    webcamElement.style.width = "1px";
-    webcamElement.style.height = "1px";
-    webcamElement.style.opacity = "0";
+    webcamElement.style.bottom = "0";
+    webcamElement.style.right = "0";
+    webcamElement.style.width = "2px";
+    webcamElement.style.height = "2px";
+    webcamElement.style.opacity = "0.01";
     webcamElement.style.pointerEvents = "none";
     document.body.appendChild(webcamElement);
 
     webcamElement.srcObject = stream;
 
-    // Explicitly play() so Firefox starts decoding frames immediately after permission is granted
+    await new Promise((resolve) => {
+      webcamElement.onloadeddata = () => resolve();
+      setTimeout(resolve, 1500);
+    });
+
     await webcamElement.play();
 
-    // Wait briefly until valid dimensions are available (with a 2-second failsafe)
-    const startTime = performance.now();
-    const waitForDimensions = () => {
-      if (webcamElement.videoWidth > 0 && webcamElement.videoHeight > 0) {
-        if (!isDetecting) {
-          isDetecting = true;
-          try {
-            faceMesh.detectStart(webcamElement, gotFaces);
-          } catch (err) {
-            console.error("FaceMesh detectStart error:", err);
-          }
-        }
-        finishOnce();
-      } else if (performance.now() - startTime < 2000) {
-        requestAnimationFrame(waitForDimensions);
-      } else {
-        console.warn("Webcam dimensions timeout, proceeding anyway.");
-        finishOnce();
-      }
-    };
+    if (!faceMesh && typeof ml5 !== "undefined") {
+      faceMesh = ml5.faceMesh(options);
+    }
 
-    waitForDimensions();
+    if (faceMesh && !isDetecting) {
+      isDetecting = true;
+      requestAnimationFrame(runDetectionLoop);
+    }
+
+    finishOnce();
   } catch (err) {
-    console.error("Camera permission or stream error:", err);
+    console.warn("Camera permission denied or unavailable:", err);
+    cameraActive = false;
     finishOnce();
   }
 }
@@ -677,22 +832,23 @@ function startFirstVideo() {
 
   userStartAudio();
 
+  // Do NOT call fullscreen() here — it dismisses Windows Firefox camera prompts
+  // and causes iOS Safari to crash/reject user gestures.
   startFaceDetection(() => {
     isStartingExperience = false;
-    try {
-      if (!fullscreen()) {
-        fullscreen(true);
-      }
-    } catch (e) {}
-
-    fitCanvasToWindow(0.95);
+    fitCanvasToWindow();
     currentState = "startVideo";
-    startVideo.play();
+    startVideo.play().catch(() => {
+      videoEnded();
+    });
   });
 }
 
 function windowResized() {
-  fitCanvasToWindow(0.95);
+  clearTimeout(resizeTimeoutId);
+  resizeTimeoutId = setTimeout(() => {
+    fitCanvasToWindow();
+  }, 150);
 }
 
 function clearImages() {
@@ -711,7 +867,9 @@ function clearImages() {
 
 function playEndVideo() {
   clear();
-  endVideo.play();
+  endVideo.play().catch(() => {
+    reset();
+  });
 }
 
 function videoEnded() {
@@ -738,11 +896,6 @@ function shuffleArray(array) {
 
 function reset() {
   isDetecting = false;
-  try {
-    if (faceMesh && faceMesh.detectStop) {
-      faceMesh.detectStop();
-    }
-  } catch (e) {}
   try {
     if (webcamElement && webcamElement.srcObject) {
       webcamElement.srcObject.getTracks().forEach((track) => track.stop());
