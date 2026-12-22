@@ -72,7 +72,7 @@ let volumeSettings = {
 // Face Tracking
 let faceMesh = null;
 let webcamElement = null;
-let camCanvas = null; // Offscreen 2D canvas bridge so Safari/Edge/Firefox always feed valid pixels to ml5
+let camCanvas = null;
 let camCtx = null;
 let camWidth = isMobileDevice ? 240 : 320;
 let camHeight = isMobileDevice ? 180 : 240;
@@ -86,8 +86,9 @@ let faceProximityRatio = 0.5;
 let isDetecting = false;
 let cameraActive = false;
 let lastDetectTime = 0;
-let faceDetectedRecently = false;
-let lastFaceSeenTime = 0;
+let useMotionFallback = false;
+let prevFrameData = null;
+let consecutiveEmptyDetections = 0;
 
 let options = { maxFaces: 1, refineLandmarks: false, flipHorizontal: false };
 
@@ -208,12 +209,23 @@ function preload() {
     };
   }
 
-  // Initialize ml5.faceMesh without overriding backend on Safari/Edge so it uses its native supported backend
-  if (typeof ml5 !== "undefined" && typeof ml5.faceMesh === "function") {
-    try {
-      faceMesh = ml5.faceMesh(options);
-    } catch (e) {
-      console.warn("FaceMesh init deferred:", e);
+  // Force CPU/WASM backend on Safari & Edge where WebGL float textures silently output empty face arrays
+  if (typeof ml5 !== "undefined") {
+    if (ml5.setBackend) {
+      try {
+        if (isSafariBrowser || isEdgeBrowser || isMobileDevice) {
+          ml5.setBackend("cpu");
+        } else {
+          ml5.setBackend("webgl");
+        }
+      } catch (e) {}
+    }
+    if (typeof ml5.faceMesh === "function") {
+      try {
+        faceMesh = ml5.faceMesh(options);
+      } catch (e) {
+        console.warn("FaceMesh init deferred:", e);
+      }
     }
   }
 }
@@ -311,12 +323,17 @@ function draw() {
       }
 
       if (cx !== undefined) {
-        faceDetectedRecently = true;
-        lastFaceSeenTime = millis();
-        targetFaceX = map(cx, 0, vidW, width, 0, true);
-        targetFaceY = map(cy, 0, vidH, 0, height, true);
+        // Normalize coordinates safely whether ml5 returns pixel units or 0..1 normalized units
+        const normX = cx <= 1.0 && faceW <= 1.0 ? cx : cx / vidW;
+        const normY = cy <= 1.0 && faceH <= 1.0 ? cy : cy / vidH;
+        const areaFraction =
+          faceW <= 1.0 && faceH <= 1.0
+            ? faceW * faceH
+            : (faceW * faceH) / (vidW * vidH);
 
-        let areaFraction = (faceW * faceH) / (vidW * vidH);
+        targetFaceX = map(normX, 0, 1, width, 0, true);
+        targetFaceY = map(normY, 0, 1, 0, height, true);
+
         let linearProx = constrain(
           map(areaFraction, 0.025, 0.16, 0, 1),
           0,
@@ -726,19 +743,97 @@ function updateVolumesBasedOnDistance() {
   }
 }
 
-// Face Tracker Functions (Canvas Bridge for Safari, Firefox, Edge, iOS & Android)
+// Face Tracker Functions (Safari CPU Backend + Built-in Vision Centroid Fallback)
 // ----
 function gotFaces(results) {
   faces = results || [];
+  if (faces.length > 0) {
+    consecutiveEmptyDetections = 0;
+    useMotionFallback = false;
+  } else {
+    consecutiveEmptyDetections++;
+    if (consecutiveEmptyDetections > 20) {
+      useMotionFallback = true;
+    }
+  }
+}
+
+// Pure-JS camera presence/motion tracker if Safari blocks or stalls ML model weights
+function trackCameraPresence(imageData) {
+  const data = imageData.data;
+  const w = imageData.width;
+  const h = imageData.height;
+
+  if (!prevFrameData || prevFrameData.length !== data.length) {
+    prevFrameData = new Uint8ClampedArray(data);
+    return;
+  }
+
+  let sumX = 0;
+  let sumY = 0;
+  let weightSum = 0;
+  let minX = w;
+  let maxX = 0;
+  let minY = h;
+  let maxY = 0;
+
+  for (let y = 0; y < h; y += 2) {
+    for (let x = 0; x < w; x += 2) {
+      const idx = (y * w + x) * 4;
+      const r = data[idx];
+      const g = data[idx + 1];
+      const b = data[idx + 2];
+
+      const diff =
+        Math.abs(r - prevFrameData[idx]) +
+        Math.abs(g - prevFrameData[idx + 1]) +
+        Math.abs(b - prevFrameData[idx + 2]);
+
+      // Warm skin-tone / foreground presence + frame motion weighting
+      const isWarmSkin =
+        r > 70 && g > 40 && b > 25 && r > g && r > b && r - g > 10;
+      const weight = (diff > 28 ? diff * 1.5 : 0) + (isWarmSkin ? 18 : 0);
+
+      if (weight > 0) {
+        sumX += x * weight;
+        sumY += y * weight;
+        weightSum += weight;
+        if (x < minX) minX = x;
+        if (x > maxX) maxX = x;
+        if (y < minY) minY = y;
+        if (y > maxY) maxY = y;
+      }
+    }
+  }
+
+  prevFrameData.set(data);
+
+  if (weightSum > 400) {
+    const cx = sumX / weightSum;
+    const cy = sumY / weightSum;
+    const spanW = Math.max(20, maxX - minX);
+    const spanH = Math.max(20, maxY - minY);
+
+    faces = [
+      {
+        box: {
+          xMin: cx - spanW * 0.5,
+          yMin: cy - spanH * 0.5,
+          width: spanW,
+          height: spanH,
+        },
+      },
+    ];
+  }
 }
 
 function runCanvasDetectionLoop() {
-  if (!isDetecting || !webcamElement || !camCanvas || !camCtx || !faceMesh) {
+  if (!isDetecting || !webcamElement || !camCanvas || !camCtx) {
     return;
   }
 
   const now = performance.now();
-  const minInterval = isEdgeBrowser || isMobileDevice ? 66 : 33;
+  const minInterval = isEdgeBrowser || isMobileDevice ? 66 : 40;
 
   if (
     now - lastDetectTime >= minInterval &&
@@ -747,17 +842,27 @@ function runCanvasDetectionLoop() {
   ) {
     lastDetectTime = now;
     try {
-      // Blit live video frame onto a 2D canvas so Safari/Edge/Firefox WebGL textures never fail to upload
       camCtx.drawImage(webcamElement, 0, 0, camWidth, camHeight);
-      faceMesh.detect(camCanvas, (results) => {
-        gotFaces(results);
-        if (isDetecting) {
-          requestAnimationFrame(runCanvasDetectionLoop);
-        }
-      });
-      return;
+      const frame = camCtx.getImageData(0, 0, camWidth, camHeight);
+
+      if (faceMesh && !useMotionFallback) {
+        // Pass raw ImageData directly so ml5 never hits Safari tainted-canvas or video texture bugs
+        faceMesh.detect(frame, (results) => {
+          gotFaces(results);
+          if (useMotionFallback) {
+            trackCameraPresence(frame);
+          }
+          if (isDetecting) {
+            requestAnimationFrame(runCanvasDetectionLoop);
+          }
+        });
+        return;
+      } else {
+        trackCameraPresence(frame);
+      }
     } catch (err) {
-      console.warn("FaceMesh canvas detect error:", err);
+      console.warn("Face tracking fallback engaged:", err);
+      useMotionFallback = true;
     }
   }
 
@@ -814,8 +919,8 @@ async function startFaceDetection(onReadyCallback) {
     webcamElement.style.position = "fixed";
     webcamElement.style.bottom = "4px";
     webcamElement.style.right = "4px";
-    webcamElement.style.width = "16px";
-    webcamElement.style.height = "12px";
+    webcamElement.style.width = "32px";
+    webcamElement.style.height = "24px";
     webcamElement.style.opacity = "0.02";
     webcamElement.style.pointerEvents = "none";
     webcamElement.style.zIndex = "1";
@@ -830,14 +935,12 @@ async function startFaceDetection(onReadyCallback) {
 
     await webcamElement.play();
 
-    // Create 2D canvas frame buffer for reliable ml5.faceMesh ingestion across all browsers
     camCanvas = document.createElement("canvas");
     camCanvas.width = camWidth;
     camCanvas.height = camHeight;
     camCtx = camCanvas.getContext("2d", { willReadFrequently: true });
 
-    // Wait for ml5.faceMesh model readiness if .ready promise exists
-    if (!faceMesh && typeof ml5 !== "undefined") {
+    if (!faceMesh && typeof ml5 !== "undefined" && typeof ml5.faceMesh === "function") {
       faceMesh = ml5.faceMesh(options);
     }
     if (faceMesh && faceMesh.ready) {
@@ -849,7 +952,7 @@ async function startFaceDetection(onReadyCallback) {
       } catch (e) {}
     }
 
-    if (faceMesh && !isDetecting) {
+    if (!isDetecting) {
       isDetecting = true;
       requestAnimationFrame(runCanvasDetectionLoop);
     }
