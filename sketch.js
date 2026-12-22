@@ -72,6 +72,8 @@ let volumeSettings = {
 // Face Tracking
 let faceMesh = null;
 let webcamElement = null;
+let camCanvas = null; // Offscreen 2D canvas bridge so Safari/Edge/Firefox always feed valid pixels to ml5
+let camCtx = null;
 let camWidth = isMobileDevice ? 240 : 320;
 let camHeight = isMobileDevice ? 180 : 240;
 let faces = [];
@@ -84,6 +86,8 @@ let faceProximityRatio = 0.5;
 let isDetecting = false;
 let cameraActive = false;
 let lastDetectTime = 0;
+let faceDetectedRecently = false;
+let lastFaceSeenTime = 0;
 
 let options = { maxFaces: 1, refineLandmarks: false, flipHorizontal: false };
 
@@ -204,15 +208,8 @@ function preload() {
     };
   }
 
-  // Edge & mobile devices suffer severe WebGL shader stalls; prefer safe backend
-  if (typeof ml5 !== "undefined") {
-    if (ml5.setBackend) {
-      try {
-        if (!isEdgeBrowser && !isMobileDevice) {
-          ml5.setBackend("webgl");
-        }
-      } catch (e) {}
-    }
+  // Initialize ml5.faceMesh without overriding backend on Safari/Edge so it uses its native supported backend
+  if (typeof ml5 !== "undefined" && typeof ml5.faceMesh === "function") {
     try {
       faceMesh = ml5.faceMesh(options);
     } catch (e) {
@@ -281,8 +278,8 @@ function draw() {
     let face = faces[0];
     if (face) {
       let cx, cy, faceW, faceH;
-      const vidW = (webcamElement && webcamElement.videoWidth) || camWidth;
-      const vidH = (webcamElement && webcamElement.videoHeight) || camHeight;
+      const vidW = camWidth;
+      const vidH = camHeight;
 
       if (face.box) {
         cx = face.box.xMin + face.box.width * 0.5;
@@ -314,6 +311,8 @@ function draw() {
       }
 
       if (cx !== undefined) {
+        faceDetectedRecently = true;
+        lastFaceSeenTime = millis();
         targetFaceX = map(cx, 0, vidW, width, 0, true);
         targetFaceY = map(cy, 0, vidH, 0, height, true);
 
@@ -328,7 +327,7 @@ function draw() {
         targetIconWidth = map(faceProximityRatio, 0, 1, 35, 115);
       }
     } else if (!cameraActive) {
-      // Fallback pointer tracking only if camera permission was denied or unavailable
+      // Only fall back to mouse pointer when camera permission was denied or no camera exists
       if (mouseX > 0 || mouseY > 0) {
         targetFaceX = constrain(mouseX, 0, width);
         targetFaceY = constrain(mouseY, 0, height);
@@ -727,14 +726,16 @@ function updateVolumesBasedOnDistance() {
   }
 }
 
-// Face Tracker Functions (Safari + Windows Firefox + Edge + iOS & Android)
+// Face Tracker Functions (Canvas Bridge for Safari, Firefox, Edge, iOS & Android)
 // ----
 function gotFaces(results) {
   faces = results || [];
 }
 
-function runDetectionLoop() {
-  if (!isDetecting || !webcamElement || !faceMesh) return;
+function runCanvasDetectionLoop() {
+  if (!isDetecting || !webcamElement || !camCanvas || !camCtx || !faceMesh) {
+    return;
+  }
 
   const now = performance.now();
   const minInterval = isEdgeBrowser || isMobileDevice ? 66 : 33;
@@ -746,20 +747,22 @@ function runDetectionLoop() {
   ) {
     lastDetectTime = now;
     try {
-      faceMesh.detect(webcamElement, (results) => {
+      // Blit live video frame onto a 2D canvas so Safari/Edge/Firefox WebGL textures never fail to upload
+      camCtx.drawImage(webcamElement, 0, 0, camWidth, camHeight);
+      faceMesh.detect(camCanvas, (results) => {
         gotFaces(results);
         if (isDetecting) {
-          requestAnimationFrame(runDetectionLoop);
+          requestAnimationFrame(runCanvasDetectionLoop);
         }
       });
       return;
     } catch (err) {
-      console.warn("FaceMesh frame error:", err);
+      console.warn("FaceMesh canvas detect error:", err);
     }
   }
 
   if (isDetecting) {
-    requestAnimationFrame(runDetectionLoop);
+    requestAnimationFrame(runCanvasDetectionLoop);
   }
 }
 
@@ -783,7 +786,6 @@ async function startFaceDetection(onReadyCallback) {
   }
 
   try {
-    // Plain video:true on Safari/macOS prevents OverconstrainedError on iMac cameras
     const videoConstraints =
       isSafariBrowser && !isMobileDevice
         ? true
@@ -808,15 +810,15 @@ async function startFaceDetection(onReadyCallback) {
     webcamElement.setAttribute("webkit-playsinline", "");
     webcamElement.setAttribute("muted", "");
 
-    // Safari throttles tiny 2x2 videos; keep a full-size transparent video element so Safari decodes frames continuously
+    // Keep video element subtly visible inside DOM so Safari never suspends hardware video decoding
     webcamElement.style.position = "fixed";
-    webcamElement.style.top = "0";
-    webcamElement.style.left = "0";
-    webcamElement.style.width = camWidth + "px";
-    webcamElement.style.height = camHeight + "px";
-    webcamElement.style.opacity = "0";
+    webcamElement.style.bottom = "4px";
+    webcamElement.style.right = "4px";
+    webcamElement.style.width = "16px";
+    webcamElement.style.height = "12px";
+    webcamElement.style.opacity = "0.02";
     webcamElement.style.pointerEvents = "none";
-    webcamElement.style.zIndex = "-1";
+    webcamElement.style.zIndex = "1";
     document.body.appendChild(webcamElement);
 
     webcamElement.srcObject = stream;
@@ -828,18 +830,28 @@ async function startFaceDetection(onReadyCallback) {
 
     await webcamElement.play();
 
+    // Create 2D canvas frame buffer for reliable ml5.faceMesh ingestion across all browsers
+    camCanvas = document.createElement("canvas");
+    camCanvas.width = camWidth;
+    camCanvas.height = camHeight;
+    camCtx = camCanvas.getContext("2d", { willReadFrequently: true });
+
+    // Wait for ml5.faceMesh model readiness if .ready promise exists
     if (!faceMesh && typeof ml5 !== "undefined") {
       faceMesh = ml5.faceMesh(options);
     }
+    if (faceMesh && faceMesh.ready) {
+      try {
+        await Promise.race([
+          faceMesh.ready,
+          new Promise((res) => setTimeout(res, 2500)),
+        ]);
+      } catch (e) {}
+    }
 
-    // Use ml5's native detectStart loop (most reliable on Safari), with manual loop fallback
     if (faceMesh && !isDetecting) {
       isDetecting = true;
-      if (typeof faceMesh.detectStart === "function") {
-        faceMesh.detectStart(webcamElement, gotFaces);
-      } else {
-        requestAnimationFrame(runDetectionLoop);
-      }
+      requestAnimationFrame(runCanvasDetectionLoop);
     }
 
     finishOnce();
