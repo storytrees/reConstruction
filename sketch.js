@@ -187,9 +187,15 @@ function setup() {
       ) {
         e.preventDefault();
       }
-      if (!e.repeat) {
-        handleAdvanceInput();
+      if (e.repeat) return;
+
+      // Pressing 'q' or 'Q' triggers a full presentation reset
+      if (e.key === "q" || e.key === "Q") {
+        reset();
+        return;
       }
+
+      handleAdvanceInput();
     },
     true
   );
