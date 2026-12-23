@@ -19,6 +19,7 @@ let transitionTimeoutId = null;
 let blankScreenTimeoutId = null;
 let isAdvancing = false;
 let isStartingExperience = false;
+let lastAdvanceTime = 0;
 
 // Visual Stimuli
 let iconWidth = 100;
@@ -77,7 +78,7 @@ let faceProximityRatio = 0.5;
 let isDetecting = false;
 let options = { maxFaces: 1, refineLandmarks: false, flipHorizontal: false };
 
-// Helper to keep internal canvas resolution fast on high-DPI displays
+// Helper to keep internal canvas resolution fast on high-DPI iMac displays
 function getOptimalCanvasSize(scaleFactor = 0.9) {
   const maxW = 1280;
   let targetW = Math.floor(windowWidth * scaleFactor);
@@ -112,6 +113,7 @@ function preload() {
 
   startVideo = createVideo(["videos/startVideo.mp4"]);
   startVideo.hide();
+  startVideo.elt.preload = "auto";
   startVideo.elt.playsInline = true;
   startVideo.elt.setAttribute("playsinline", "");
   startVideo.elt.setAttribute("webkit-playsinline", "");
@@ -127,6 +129,7 @@ function preload() {
 
   endVideo = createVideo(["videos/endVideo.mp4"]);
   endVideo.hide();
+  endVideo.elt.preload = "auto";
   endVideo.elt.playsInline = true;
   endVideo.elt.setAttribute("playsinline", "");
   endVideo.elt.setAttribute("webkit-playsinline", "");
@@ -164,6 +167,32 @@ function setup() {
   fitCanvasToWindow(0.9);
   background(255);
   frameRate(30);
+
+  // Pre-buffer the intro video so it starts instantaneously after camera permission
+  try {
+    startVideo.elt.load();
+  } catch (e) {}
+
+  // Ensure window focus so keyboard events fire reliably even after fullscreen or permission dialogs
+  window.focus();
+  window.addEventListener(
+    "keydown",
+    function (e) {
+      if (
+        e.key === " " ||
+        e.key === "ArrowUp" ||
+        e.key === "ArrowDown" ||
+        e.key === "ArrowLeft" ||
+        e.key === "ArrowRight"
+      ) {
+        e.preventDefault();
+      }
+      if (!e.repeat) {
+        handleAdvanceInput();
+      }
+    },
+    true
+  );
 
   loadPuzzleAssets(1).then(() => {
     currentState = "splashScreen";
@@ -313,28 +342,34 @@ function draw() {
   }
 }
 
-// User Interactions
+// User Interactions (Supports both Keyboard & Mouse anywhere to advance)
 // -----
-function keyPressed() {
+function handleAdvanceInput() {
+  const now = performance.now();
+  if (now - lastAdvanceTime < 350) return;
+  lastAdvanceTime = now;
+
   if (currentState === "splashScreen" && !isStartingExperience) {
     startFirstVideo();
+  } else if (currentState === "startVideo") {
+    try {
+      startVideo.elt.pause();
+      startVideo.elt.currentTime = 0;
+    } catch (e) {}
+    videoEnded();
+  } else if (currentState === "endVideo") {
+    try {
+      endVideo.elt.pause();
+      endVideo.elt.currentTime = 0;
+    } catch (e) {}
+    reset();
   } else if (currentState === "mainLoop" && !isAdvancing) {
     advancePuzzle();
   }
 }
 
 function mouseClicked() {
-  if (currentState === "splashScreen" && !isStartingExperience) {
-    startFirstVideo();
-  } else if (currentState === "startVideo") {
-    startVideo.stop();
-    videoEnded();
-  } else if (currentState === "endVideo") {
-    endVideo.stop();
-    reset();
-  } else if (currentState === "mainLoop" && !isAdvancing) {
-    advancePuzzle();
-  }
+  handleAdvanceInput();
 }
 
 // Advance puzzle functions
@@ -591,7 +626,7 @@ function updateVolumesBasedOnDistance() {
   }
 }
 
-// Face Tracker Functions (Chrome + Safari + Firefox + Edge race-condition proof)
+// Face Tracker Functions (Low-latency non-blocking startup)
 // ----
 function gotFaces(results) {
   faces = results || [];
@@ -639,13 +674,12 @@ async function startFaceDetection(onReadyCallback) {
     if (onReadyCallback) onReadyCallback();
   };
 
-  // Hard 4-second watchdog: guarantees the grey splash overlay never stays stuck
-  // even if Chrome/Safari stalls on camera hardware initialization after permission.
+  // Safety watchdog in case camera permission prompt or driver stalls
   watchdogTimer = setTimeout(() => {
     console.warn("Camera startup watchdog triggered; dismissing grey overlay.");
     attachFaceMeshWhenReady();
     finishOnce();
-  }, 4000);
+  }, 3500);
 
   try {
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
@@ -683,24 +717,9 @@ async function startFaceDetection(onReadyCallback) {
     webcamElement.style.pointerEvents = "none";
     document.body.appendChild(webcamElement);
 
-    // Wait for metadata/first frame BEFORE calling play() to avoid Chrome/Safari .play() hangs
-    const metadataReady = new Promise((resolve) => {
-      if (webcamElement.readyState >= 1) {
-        resolve();
-      } else {
-        webcamElement.addEventListener("loadedmetadata", () => resolve(), {
-          once: true,
-        });
-        webcamElement.addEventListener("loadeddata", () => resolve(), {
-          once: true,
-        });
-      }
-    });
-
     webcamElement.srcObject = stream;
-    await metadataReady;
 
-    // Non-blocking play() with catch so Safari never hangs if play promise stalls
+    // Start playback immediately without blocking the intro video transition
     const playPromise = webcamElement.play();
     if (playPromise && typeof playPromise.catch === "function") {
       playPromise.catch((err) => {
@@ -708,10 +727,10 @@ async function startFaceDetection(onReadyCallback) {
       });
     }
 
-    // Attach faceMesh as soon as video frames have valid dimensions (even if delayed)
+    // Attach faceMesh asynchronously once the webcam stream pushes its first frame
     attachFaceMeshWhenReady();
 
-    // Dismiss the greyout overlay immediately once stream metadata is ready
+    // Launch the intro video the very instant getUserMedia resolves (zero extra wait)
     finishOnce();
   } catch (err) {
     console.error("Camera permission or stream error:", err);
@@ -727,18 +746,17 @@ function startFirstVideo() {
 
   userStartAudio();
 
+  // Prime the intro video element during the initial user gesture so Safari allows instant playback
+  try {
+    startVideo.elt.muted = false;
+    startVideo.elt.load();
+  } catch (e) {}
+
   startFaceDetection(() => {
     isStartingExperience = false;
-    try {
-      if (!fullscreen()) {
-        fullscreen(true);
-      }
-    } catch (e) {}
-
-    fitCanvasToWindow(0.95);
     currentState = "startVideo";
 
-    // Safely start intro video; if Safari blocks autoplay after async permission wait, advance cleanly
+    // Start playing startVideo immediately before fullscreen layout reflow
     try {
       const vidPromise = startVideo.elt.play();
       if (vidPromise && typeof vidPromise.catch === "function") {
@@ -750,6 +768,23 @@ function startFirstVideo() {
     } catch (e) {
       videoEnded();
     }
+
+    // Request fullscreen right after playback kicks off so it never delays frame 1
+    try {
+      if (!fullscreen()) {
+        fullscreen(true);
+      }
+    } catch (e) {}
+
+    // Reclaim keyboard focus after fullscreen transition
+    try {
+      window.focus();
+      if (document.activeElement && document.activeElement.blur) {
+        document.activeElement.blur();
+      }
+    } catch (e) {}
+
+    fitCanvasToWindow(0.95);
   });
 }
 
