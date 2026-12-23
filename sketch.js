@@ -77,7 +77,7 @@ let faceProximityRatio = 0.5;
 let isDetecting = false;
 let options = { maxFaces: 1, refineLandmarks: false, flipHorizontal: false };
 
-// Helper to keep internal canvas resolution fast on high-DPI iMac displays
+// Helper to keep internal canvas resolution fast on high-DPI displays
 function getOptimalCanvasSize(scaleFactor = 0.9) {
   const maxW = 1280;
   let targetW = Math.floor(windowWidth * scaleFactor);
@@ -249,6 +249,10 @@ function draw() {
         faceProximityRatio = lerp(faceProximityRatio, curvedProx, 0.18);
         targetIconWidth = map(faceProximityRatio, 0, 1, 35, 115);
       }
+    } else if (!isDetecting && (mouseX !== 0 || mouseY !== 0)) {
+      // Fallback to cursor tracking if camera did not initialize
+      targetFaceX = constrain(mouseX, 0, width);
+      targetFaceY = constrain(mouseY, 0, height);
     }
 
     faceX = lerp(faceX, targetFaceX, faceSmoothing);
@@ -587,10 +591,36 @@ function updateVolumesBasedOnDistance() {
   }
 }
 
-// Face Tracker Functions (Firefox + Windows + Safari compatible)
+// Face Tracker Functions (Chrome + Safari + Firefox + Edge race-condition proof)
 // ----
 function gotFaces(results) {
   faces = results || [];
+}
+
+function attachFaceMeshWhenReady() {
+  if (!webcamElement || isDetecting) return;
+
+  const startTracking = () => {
+    if (isDetecting) return;
+    if (webcamElement.videoWidth > 0 && webcamElement.videoHeight > 0) {
+      isDetecting = true;
+      try {
+        if (faceMesh && typeof faceMesh.detectStart === "function") {
+          faceMesh.detectStart(webcamElement, gotFaces);
+        }
+      } catch (err) {
+        console.error("FaceMesh detectStart error:", err);
+        isDetecting = false;
+      }
+    }
+  };
+
+  if (webcamElement.readyState >= 2 && webcamElement.videoWidth > 0) {
+    startTracking();
+  } else {
+    webcamElement.addEventListener("loadeddata", startTracking, { once: true });
+    webcamElement.addEventListener("playing", startTracking, { once: true });
+  }
 }
 
 async function startFaceDetection(onReadyCallback) {
@@ -600,18 +630,35 @@ async function startFaceDetection(onReadyCallback) {
   targetFaceY = height / 2;
 
   let finished = false;
+  let watchdogTimer = null;
+
   const finishOnce = () => {
     if (finished) return;
     finished = true;
+    if (watchdogTimer) clearTimeout(watchdogTimer);
     if (onReadyCallback) onReadyCallback();
   };
 
+  // Hard 4-second watchdog: guarantees the grey splash overlay never stays stuck
+  // even if Chrome/Safari stalls on camera hardware initialization after permission.
+  watchdogTimer = setTimeout(() => {
+    console.warn("Camera startup watchdog triggered; dismissing grey overlay.");
+    attachFaceMeshWhenReady();
+    finishOnce();
+  }, 4000);
+
   try {
-    // Use native getUserMedia directly so Firefox & Windows cameras never hang on p5 createCapture
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      console.warn("getUserMedia unavailable in this browser context.");
+      finishOnce();
+      return;
+    }
+
     const stream = await navigator.mediaDevices.getUserMedia({
       video: {
         width: { ideal: camWidth },
         height: { ideal: camHeight },
+        facingMode: "user",
       },
       audio: false,
     });
@@ -626,7 +673,7 @@ async function startFaceDetection(onReadyCallback) {
     webcamElement.setAttribute("webkit-playsinline", "");
     webcamElement.setAttribute("muted", "");
 
-    // Keep element visually invisible WITHOUT display:none so Firefox continuously decodes frames
+    // Keep element visually invisible WITHOUT display:none so browsers continuously decode frames
     webcamElement.style.position = "fixed";
     webcamElement.style.top = "0";
     webcamElement.style.left = "0";
@@ -636,33 +683,36 @@ async function startFaceDetection(onReadyCallback) {
     webcamElement.style.pointerEvents = "none";
     document.body.appendChild(webcamElement);
 
-    webcamElement.srcObject = stream;
-
-    // Explicitly play() so Firefox starts decoding frames immediately after permission is granted
-    await webcamElement.play();
-
-    // Wait briefly until valid dimensions are available (with a 2-second failsafe)
-    const startTime = performance.now();
-    const waitForDimensions = () => {
-      if (webcamElement.videoWidth > 0 && webcamElement.videoHeight > 0) {
-        if (!isDetecting) {
-          isDetecting = true;
-          try {
-            faceMesh.detectStart(webcamElement, gotFaces);
-          } catch (err) {
-            console.error("FaceMesh detectStart error:", err);
-          }
-        }
-        finishOnce();
-      } else if (performance.now() - startTime < 2000) {
-        requestAnimationFrame(waitForDimensions);
+    // Wait for metadata/first frame BEFORE calling play() to avoid Chrome/Safari .play() hangs
+    const metadataReady = new Promise((resolve) => {
+      if (webcamElement.readyState >= 1) {
+        resolve();
       } else {
-        console.warn("Webcam dimensions timeout, proceeding anyway.");
-        finishOnce();
+        webcamElement.addEventListener("loadedmetadata", () => resolve(), {
+          once: true,
+        });
+        webcamElement.addEventListener("loadeddata", () => resolve(), {
+          once: true,
+        });
       }
-    };
+    });
 
-    waitForDimensions();
+    webcamElement.srcObject = stream;
+    await metadataReady;
+
+    // Non-blocking play() with catch so Safari never hangs if play promise stalls
+    const playPromise = webcamElement.play();
+    if (playPromise && typeof playPromise.catch === "function") {
+      playPromise.catch((err) => {
+        console.warn("webcamElement.play() warning:", err);
+      });
+    }
+
+    // Attach faceMesh as soon as video frames have valid dimensions (even if delayed)
+    attachFaceMeshWhenReady();
+
+    // Dismiss the greyout overlay immediately once stream metadata is ready
+    finishOnce();
   } catch (err) {
     console.error("Camera permission or stream error:", err);
     finishOnce();
@@ -687,7 +737,19 @@ function startFirstVideo() {
 
     fitCanvasToWindow(0.95);
     currentState = "startVideo";
-    startVideo.play();
+
+    // Safely start intro video; if Safari blocks autoplay after async permission wait, advance cleanly
+    try {
+      const vidPromise = startVideo.elt.play();
+      if (vidPromise && typeof vidPromise.catch === "function") {
+        vidPromise.catch((err) => {
+          console.warn("startVideo autoplay fallback:", err);
+          videoEnded();
+        });
+      }
+    } catch (e) {
+      videoEnded();
+    }
   });
 }
 
@@ -711,7 +773,14 @@ function clearImages() {
 
 function playEndVideo() {
   clear();
-  endVideo.play();
+  try {
+    const vidPromise = endVideo.elt.play();
+    if (vidPromise && typeof vidPromise.catch === "function") {
+      vidPromise.catch(() => reset());
+    }
+  } catch (e) {
+    reset();
+  }
 }
 
 function videoEnded() {
