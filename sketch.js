@@ -63,7 +63,7 @@ let volumeSettings = {
   Gsharp: 0.2,
 };
 
-// Face Tracking (Lightweight 320x240 capture for cross-browser speed)
+// Face Tracking (Cross-browser + Firefox Windows compatible)
 let faceMesh;
 let webcamElement = null;
 let camWidth = 320;
@@ -76,9 +76,11 @@ let targetFaceY = 0;
 let faceSmoothing = 0.22;
 let faceProximityRatio = 0.5;
 let isDetecting = false;
+let hasReceivedFaceFrame = false;
+let facePollTimer = null;
 let options = { maxFaces: 1, refineLandmarks: false, flipHorizontal: false };
 
-// Helper to keep internal canvas resolution fast on high-DPI iMac displays
+// Helper to keep internal canvas resolution fast on high-DPI displays
 function getOptimalCanvasSize(scaleFactor = 0.9) {
   const maxW = 1280;
   let targetW = Math.floor(windowWidth * scaleFactor);
@@ -152,7 +154,10 @@ function preload() {
   );
   envelope.setRange(1.0, 0);
 
-  if (typeof ml5 !== "undefined" && ml5.setBackend) {
+  // Use WebGL on Chromium/Safari, but let Firefox choose its optimal backend (avoids Windows Firefox WebGL texture upload stalls)
+  const isFirefox =
+    typeof navigator !== "undefined" && /firefox/i.test(navigator.userAgent);
+  if (!isFirefox && typeof ml5 !== "undefined" && ml5.setBackend) {
     try {
       ml5.setBackend("webgl");
     } catch (e) {}
@@ -284,8 +289,8 @@ function draw() {
         faceProximityRatio = lerp(faceProximityRatio, curvedProx, 0.18);
         targetIconWidth = map(faceProximityRatio, 0, 1, 35, 115);
       }
-    } else if (!isDetecting && (mouseX !== 0 || mouseY !== 0)) {
-      // Fallback to cursor tracking if camera did not initialize
+    } else if (!isDetecting && !hasReceivedFaceFrame && (mouseX !== 0 || mouseY !== 0)) {
+      // Fallback to cursor tracking ONLY when camera tracking is completely unavailable
       targetFaceX = constrain(mouseX, 0, width);
       targetFaceY = constrain(mouseY, 0, height);
     }
@@ -632,19 +637,35 @@ function updateVolumesBasedOnDistance() {
   }
 }
 
-// Face Tracker Functions (Low-latency non-blocking startup)
+// Face Tracker Functions (Firefox Windows + Chrome + Edge + Safari compatible)
 // ----
 function gotFaces(results) {
   faces = results || [];
+  if (faces.length > 0) {
+    hasReceivedFaceFrame = true;
+  }
 }
 
 function attachFaceMeshWhenReady() {
   if (!webcamElement || isDetecting) return;
 
-  const startTracking = () => {
-    if (isDetecting) return;
+  const tryStartTracking = () => {
+    if (isDetecting || !webcamElement) return;
+
+    // Ensure Firefox keeps decoding video frames
+    if (webcamElement.paused && webcamElement.srcObject) {
+      webcamElement.play().catch(() => {});
+    }
+
     if (webcamElement.videoWidth > 0 && webcamElement.videoHeight > 0) {
+      if (facePollTimer) {
+        clearInterval(facePollTimer);
+        facePollTimer = null;
+      }
       isDetecting = true;
+      camWidth = webcamElement.videoWidth;
+      camHeight = webcamElement.videoHeight;
+
       try {
         if (faceMesh && typeof faceMesh.detectStart === "function") {
           faceMesh.detectStart(webcamElement, gotFaces);
@@ -656,11 +677,25 @@ function attachFaceMeshWhenReady() {
     }
   };
 
-  if (webcamElement.readyState >= 2 && webcamElement.videoWidth > 0) {
-    startTracking();
-  } else {
-    webcamElement.addEventListener("loadeddata", startTracking, { once: true });
-    webcamElement.addEventListener("playing", startTracking, { once: true });
+  tryStartTracking();
+
+  if (!isDetecting) {
+    webcamElement.addEventListener("loadedmetadata", tryStartTracking, { once: true });
+    webcamElement.addEventListener("loadeddata", tryStartTracking, { once: true });
+    webcamElement.addEventListener("playing", tryStartTracking, { once: true });
+    webcamElement.addEventListener("canplay", tryStartTracking, { once: true });
+
+    // Poll every 200ms for up to 10s so slow Windows Firefox drivers never miss attaching
+    if (facePollTimer) clearInterval(facePollTimer);
+    let attempts = 0;
+    facePollTimer = setInterval(() => {
+      attempts++;
+      tryStartTracking();
+      if (isDetecting || attempts >= 50) {
+        clearInterval(facePollTimer);
+        facePollTimer = null;
+      }
+    }, 200);
   }
 }
 
@@ -680,12 +715,12 @@ async function startFaceDetection(onReadyCallback) {
     if (onReadyCallback) onReadyCallback();
   };
 
-  // Safety watchdog in case camera permission prompt or driver stalls
+  // Watchdog gives Firefox on Windows up to 6.5s for camera permission + hardware init
   watchdogTimer = setTimeout(() => {
     console.warn("Camera startup watchdog triggered; dismissing grey overlay.");
     attachFaceMeshWhenReady();
     finishOnce();
-  }, 3500);
+  }, 6500);
 
   try {
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
@@ -694,11 +729,11 @@ async function startFaceDetection(onReadyCallback) {
       return;
     }
 
+    // Broad video constraint avoids Windows Firefox OverconstrainedError on Boot Camp drivers
     const stream = await navigator.mediaDevices.getUserMedia({
       video: {
         width: { ideal: camWidth },
         height: { ideal: camHeight },
-        facingMode: "user",
       },
       audio: false,
     });
@@ -713,19 +748,19 @@ async function startFaceDetection(onReadyCallback) {
     webcamElement.setAttribute("webkit-playsinline", "");
     webcamElement.setAttribute("muted", "");
 
-    // Keep element visually invisible WITHOUT display:none so browsers continuously decode frames
+    // Keep element at real dimensions with opacity 0.01 so Windows Firefox never throttles frame decoding
     webcamElement.style.position = "fixed";
     webcamElement.style.top = "0";
     webcamElement.style.left = "0";
-    webcamElement.style.width = "1px";
-    webcamElement.style.height = "1px";
-    webcamElement.style.opacity = "0";
+    webcamElement.style.width = camWidth + "px";
+    webcamElement.style.height = camHeight + "px";
+    webcamElement.style.opacity = "0.01";
+    webcamElement.style.zIndex = "-1";
     webcamElement.style.pointerEvents = "none";
     document.body.appendChild(webcamElement);
 
     webcamElement.srcObject = stream;
 
-    // Start playback immediately without blocking the intro video transition
     const playPromise = webcamElement.play();
     if (playPromise && typeof playPromise.catch === "function") {
       playPromise.catch((err) => {
@@ -733,10 +768,7 @@ async function startFaceDetection(onReadyCallback) {
       });
     }
 
-    // Attach faceMesh asynchronously once the webcam stream pushes its first frame
     attachFaceMeshWhenReady();
-
-    // Launch the intro video the very instant getUserMedia resolves (zero extra wait)
     finishOnce();
   } catch (err) {
     console.error("Camera permission or stream error:", err);
@@ -752,7 +784,6 @@ function startFirstVideo() {
 
   userStartAudio();
 
-  // Prime the intro video element during the initial user gesture so Safari allows instant playback
   try {
     startVideo.elt.muted = false;
     startVideo.elt.load();
@@ -762,7 +793,6 @@ function startFirstVideo() {
     isStartingExperience = false;
     currentState = "startVideo";
 
-    // Start playing startVideo immediately before fullscreen layout reflow
     try {
       const vidPromise = startVideo.elt.play();
       if (vidPromise && typeof vidPromise.catch === "function") {
@@ -775,14 +805,12 @@ function startFirstVideo() {
       videoEnded();
     }
 
-    // Request fullscreen right after playback kicks off so it never delays frame 1
     try {
       if (!fullscreen()) {
         fullscreen(true);
       }
     } catch (e) {}
 
-    // Reclaim keyboard focus after fullscreen transition
     try {
       window.focus();
       if (document.activeElement && document.activeElement.blur) {
@@ -848,6 +876,11 @@ function shuffleArray(array) {
 
 function reset() {
   isDetecting = false;
+  hasReceivedFaceFrame = false;
+  if (facePollTimer) {
+    clearInterval(facePollTimer);
+    facePollTimer = null;
+  }
   try {
     if (faceMesh && faceMesh.detectStop) {
       faceMesh.detectStop();
