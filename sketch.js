@@ -4,12 +4,15 @@ let debug = false; // Set to true for debugging, false for normal operation
 let puzzleTimeSeconds = debug ? 2 : 120;
 let puzzleTransitionTimeSeconds = debug ? 2 : 6;
 let audioFadeInSeconds = 3;
+let idleResetSeconds = 60; // Auto-reset to splash screen if no face/activity for 60s
+let idleAudioFadeSeconds = 2.5; // Smooth audio fade-out duration before auto-reset triggers
 
 // Puzzle Logic
 let currentState = "loading";
 let startVideo;
 let endVideo;
 let mainLoopStartTime = 0;
+let lastPresenceTime = 0;
 let puzzleNumber = 1;
 let puzzleOrder = [1, 2, 3, 4, 5, 6, 7, 8];
 shuffleArray(puzzleOrder);
@@ -19,6 +22,7 @@ let transitionTimeoutId = null;
 let blankScreenTimeoutId = null;
 let isAdvancing = false;
 let isStartingExperience = false;
+let isIdleFadingOut = false;
 let lastAdvanceTime = 0;
 
 // Visual Stimuli
@@ -245,6 +249,8 @@ function draw() {
 
     let face = faces[0];
     if (face) {
+      lastPresenceTime = millis();
+      isIdleFadingOut = false;
       let cx, cy, faceW, faceH;
       if (face.box) {
         cx = face.box.xMin + face.box.width * 0.5;
@@ -291,8 +297,32 @@ function draw() {
       }
     } else if (!isDetecting && !hasReceivedFaceFrame && (mouseX !== 0 || mouseY !== 0)) {
       // Fallback to cursor tracking ONLY when camera tracking is completely unavailable
+      if (mouseX !== pmouseX || mouseY !== pmouseY) {
+        lastPresenceTime = millis();
+        isIdleFadingOut = false;
+      }
       targetFaceX = constrain(mouseX, 0, width);
       targetFaceY = constrain(mouseY, 0, height);
+    }
+
+    // Gallery Kiosk Auto-Reset with smooth audio fade-out over the final 2.5 seconds
+    let idleElapsedMs = lastPresenceTime > 0 ? millis() - lastPresenceTime : 0;
+    let idleLimitMs = idleResetSeconds * 1000;
+    let fadeStartMs = max(0, idleLimitMs - idleAudioFadeSeconds * 1000);
+
+    if (lastPresenceTime > 0 && idleElapsedMs >= fadeStartMs && !isIdleFadingOut) {
+      isIdleFadingOut = true;
+      fadeOutAllSounds(idleAudioFadeSeconds);
+    }
+
+    if (lastPresenceTime > 0 && idleElapsedMs >= idleLimitMs) {
+      console.log(
+        "Idle timeout reached (" +
+          idleResetSeconds +
+          "s without face); resetting to splash screen."
+      );
+      reset();
+      return;
     }
 
     faceX = lerp(faceX, targetFaceX, faceSmoothing);
@@ -359,6 +389,8 @@ function handleAdvanceInput() {
   const now = performance.now();
   if (now - lastAdvanceTime < 350) return;
   lastAdvanceTime = now;
+  lastPresenceTime = millis();
+  isIdleFadingOut = false;
 
   if (currentState === "splashScreen" && !isStartingExperience) {
     startFirstVideo();
@@ -428,6 +460,8 @@ async function startNextLoop() {
 
       currentState = "mainLoop";
       mainLoopStartTime = millis();
+      lastPresenceTime = millis();
+      isIdleFadingOut = false;
       playAllSounds();
     }
   } catch (err) {
@@ -544,8 +578,11 @@ function playAllSounds() {
   }
 }
 
-function fadeOutAllSounds() {
-  let fadeDuration = max(0.5, puzzleTransitionTimeSeconds - 0.3);
+function fadeOutAllSounds(customDurationSeconds) {
+  let fadeDuration =
+    typeof customDurationSeconds === "number"
+      ? customDurationSeconds
+      : max(0.5, puzzleTransitionTimeSeconds - 0.3);
   if (backgroundSound && backgroundSound.isPlaying()) {
     backgroundSound.setVolume(0, fadeDuration);
   }
@@ -584,7 +621,7 @@ function clearSounds() {
 }
 
 function updateVolumesBasedOnDistance() {
-  if (isAdvancing) return;
+  if (isAdvancing || isIdleFadingOut) return;
 
   let elapsedSec = (millis() - mainLoopStartTime) / 1000;
   let fadeInGain = constrain(elapsedSec / audioFadeInSeconds, 0, 1);
@@ -643,6 +680,8 @@ function gotFaces(results) {
   faces = results || [];
   if (faces.length > 0) {
     hasReceivedFaceFrame = true;
+    lastPresenceTime = millis();
+    isIdleFadingOut = false;
   }
 }
 
@@ -858,6 +897,8 @@ function videoEnded() {
   blankScreenTimeoutId = setTimeout(function () {
     currentState = "mainLoop";
     mainLoopStartTime = millis();
+    lastPresenceTime = millis();
+    isIdleFadingOut = false;
     isAdvancing = false;
     playAllSounds();
   }, 2000);
@@ -877,6 +918,7 @@ function shuffleArray(array) {
 function reset() {
   isDetecting = false;
   hasReceivedFaceFrame = false;
+  isIdleFadingOut = false;
   if (facePollTimer) {
     clearInterval(facePollTimer);
     facePollTimer = null;
